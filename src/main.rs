@@ -17,6 +17,7 @@ use style::{Colors, MONO, SANS, icon, icons, weight};
 use outlook::{Folder, Mail, MailBody, Outlook};
 
 const FOLDER_SIZE: usize = 50;
+const SEARCH_FIELD: &str = "search";
 /// shortcut: polls; Outlook Web's own push channel would be instant but is undocumented.
 const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -81,6 +82,10 @@ struct App {
     dark: bool,
     /// Names on the To line of the open message.
     body_to: Vec<String>,
+    /// What is typed in the search field.
+    search: String,
+    /// The query whose results the list shows; `None` shows the folder.
+    searching: Option<String>,
     compose: Option<Compose>,
     /// A background refresh is under way; the next tick skips.
     refreshing: bool,
@@ -118,6 +123,11 @@ enum Message {
     WindowMinimize,
     WindowToggleMaximize,
     WindowClose,
+    SearchInput(String),
+    Search,
+    SearchResults(String, Result<Vec<Mail>, String>),
+    ClearSearch,
+    FocusSearch,
     Folders(Result<Vec<Folder>, String>),
     SelectFolder(String),
     Mails(String, Result<Vec<Mail>, String>),
@@ -176,6 +186,51 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::WindowMinimize => window::latest().and_then(|id| window::minimize(id, true)),
         Message::WindowToggleMaximize => window::latest().and_then(window::toggle_maximize),
         Message::WindowClose => window::latest().and_then(window::close),
+        Message::SearchInput(query) => {
+            app.search = query;
+            Task::none()
+        }
+        Message::Search => {
+            let query = app.search.trim().to_owned();
+            let Some(session) = &app.session else {
+                return Task::none();
+            };
+            if query.is_empty() {
+                return update(app, Message::ClearSearch);
+            }
+            app.status = "Zoeken…".into();
+            app.searching = Some(query.clone());
+            app.mails.clear();
+            app.open = None;
+            let term = query.clone();
+            Task::perform(
+                session.run(move |outlook| outlook.search(&term, FOLDER_SIZE)),
+                move |found| Message::SearchResults(query.clone(), found),
+            )
+        }
+        Message::SearchResults(query, found) => {
+            if app.searching.as_ref() == Some(&query) {
+                match found {
+                    Ok(mails) => {
+                        app.status = match mails.len() {
+                            1 => "1 resultaat".into(),
+                            count => format!("{count} resultaten"),
+                        };
+                        app.mails = mails;
+                    }
+                    Err(error) => app.status = format!("Zoeken mislukt: {error}"),
+                }
+            }
+            Task::none()
+        }
+        Message::ClearSearch => {
+            app.search.clear();
+            match (app.searching.take(), app.folder.clone()) {
+                (Some(_), Some(folder)) => update(app, Message::SelectFolder(folder)),
+                _ => Task::none(),
+            }
+        }
+        Message::FocusSearch => iced::widget::operation::focus(SEARCH_FIELD),
         Message::ThemeMode(mode) => {
             app.dark = mode == iced::theme::Mode::Dark;
             Task::none()
@@ -195,6 +250,8 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             };
             app.status = "Berichten laden…".into();
             app.folder = Some(id.clone());
+            app.searching = None;
+            app.search.clear();
             app.mails.clear();
             app.open = None;
             let folder = id.clone();
@@ -222,8 +279,8 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             match result {
                 Ok((folders, mails)) => {
                     app.folders = folders;
-                    // The user may have switched folders meanwhile; then only the counts are new.
-                    if app.folder.as_ref() == Some(&folder) {
+                    // The user may have switched folders or be searching; then only the counts are new.
+                    if app.folder.as_ref() == Some(&folder) && app.searching.is_none() {
                         let new = mails
                             .iter()
                             .filter(|mail| !app.mails.iter().any(|known| known.id == mail.id))
@@ -271,7 +328,12 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if mail.is_read {
                 return body;
             }
-            let (folder, mail) = (folder.clone(), mail.id.clone());
+            // A search result may live in another folder than the one selected.
+            let folder = mail
+                .parent_folder_id
+                .clone()
+                .unwrap_or_else(|| folder.clone());
+            let mail = mail.id.clone();
             let mail_id = mail.clone();
             let mark = Task::perform(
                 session.run(move |outlook| outlook.mark_read(&mail_id)),
@@ -464,7 +526,7 @@ fn view(app: &App) -> Element<'_, Message> {
                 .size(14)
                 .font(weight(SANS, font::Weight::Bold)),
             text("v0.1").size(11).font(MONO).color(c.muted),
-            space::horizontal(),
+            container(search_box(app, c)).center_x(Length::Fill),
             icon(icons::REFRESH, 14.0, c.muted),
             text(&app.status)
                 .size(12)
@@ -533,6 +595,48 @@ fn view(app: &App) -> Element<'_, Message> {
         .height(Length::Fill),
     ];
     stack![content, resize_edges()].into()
+}
+
+/// The search field from the design: Ctrl+K jumps here, Enter searches, × or Esc goes back.
+fn search_box(app: &App, c: Colors) -> Element<'_, Message> {
+    let end: Element<'_, Message> = if app.search.is_empty() && app.searching.is_none() {
+        container(text("Ctrl K").size(11).font(MONO))
+            .padding([3, 6])
+            .style(style::boxed(c.panel2, c, 5.0))
+            .into()
+    } else {
+        button(icon(icons::CLOSE, 14.0, c.muted))
+            .padding(4)
+            .style(style::icon_button(c))
+            .on_press(Message::ClearSearch)
+            .into()
+    };
+    container(
+        row![
+            icon(icons::SEARCH, 15.0, c.muted),
+            text_input("Zoeken in mail", &app.search)
+                .id(SEARCH_FIELD)
+                .on_input(Message::SearchInput)
+                .on_submit(Message::Search)
+                .style(style::bare_input(c))
+                .padding(0)
+                .size(13),
+            end,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .height(30)
+    .max_width(560)
+    .padding(Padding {
+        top: 0.0,
+        right: 6.0,
+        bottom: 0.0,
+        left: 10.0,
+    })
+    .center_y(30)
+    .style(style::boxed(c.panel, c, 8.0))
+    .into()
 }
 
 /// Thin invisible borders to resize the window by, as the desktop's frame is gone.
@@ -672,18 +776,22 @@ fn list_view(app: &App, c: Colors) -> Element<'_, Message> {
         .folders
         .iter()
         .find(|folder| app.folder.as_ref() == Some(&folder.id));
+    let (title, subtitle) = match &app.searching {
+        Some(query) => ("Zoekresultaten", format!("“{}”", style::clip(query, 24))),
+        None => (
+            folder.map_or("", |folder| folder.display_name.as_str()),
+            format!(
+                "{} ongelezen",
+                folder.map_or(0, |folder| folder.unread_item_count)
+            ),
+        ),
+    };
     let head = row![
-        text(folder.map_or("", |folder| folder.display_name.as_str()))
+        text(title)
             .size(16)
             .font(weight(SANS, font::Weight::Bold))
             .wrapping(text::Wrapping::None),
-        text(format!(
-            "{} ongelezen",
-            folder.map_or(0, |folder| folder.unread_item_count)
-        ))
-        .size(11)
-        .font(MONO)
-        .color(c.muted),
+        text(subtitle).size(11).font(MONO).color(c.muted),
         space::horizontal(),
         icon_button(icons::REFRESH, "Vernieuwen", Some(Message::Tick), c),
     ]
@@ -695,7 +803,10 @@ fn list_view(app: &App, c: Colors) -> Element<'_, Message> {
     let mut group = None;
     for mail in &app.mails {
         let at = mail.received_at();
-        let label = at.map(|at| outlook::day_group(&at, today));
+        // Search results come best match first, so day headings would jump around.
+        let label = at
+            .filter(|_| app.searching.is_none())
+            .map(|at| outlook::day_group(&at, today));
         if label.is_some() && label != group {
             items.push(
                 container(
@@ -1173,12 +1284,27 @@ fn compose_view(compose: &Compose, c: Colors) -> Element<'_, Message> {
 
 fn subscription(app: &App) -> Subscription<Message> {
     let theme = iced::system::theme_changes().map(Message::ThemeMode);
+    let keys = iced::keyboard::listen().filter_map(shortcut);
     match app.session {
         Some(_) => Subscription::batch([
             theme,
+            keys,
             iced::time::every(REFRESH_EVERY).map(|_| Message::Tick),
         ]),
-        None => theme,
+        None => Subscription::batch([theme, keys]),
+    }
+}
+
+/// Ctrl+K jumps to search; Esc leaves the search results.
+fn shortcut(event: iced::keyboard::Event) -> Option<Message> {
+    use iced::keyboard::{Event, Key, key::Named};
+    let Event::KeyPressed { key, modifiers, .. } = event else {
+        return None;
+    };
+    match key.as_ref() {
+        Key::Character("k") if modifiers.command() => Some(Message::FocusSearch),
+        Key::Named(Named::Escape) => Some(Message::ClearSearch),
+        _ => None,
     }
 }
 

@@ -73,7 +73,14 @@ pub struct Mail {
     body_preview: Option<String>,
     #[serde(default)]
     pub has_attachments: bool,
+    /// The folder it is in; search results come from all folders.
+    #[serde(default)]
+    pub parent_folder_id: Option<String>,
 }
+
+/// The fields the message list shows.
+const LIST_FIELDS: &str =
+    "Subject,From,ReceivedDateTime,IsRead,BodyPreview,HasAttachments,ParentFolderId";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -265,8 +272,20 @@ impl Outlook {
 
     pub fn messages(&mut self, folder_id: &str, count: usize) -> Result<Vec<Mail>> {
         let url = format!(
-            "{API}/mailfolders/{}/messages?$top={count}&$select=Subject,From,ReceivedDateTime,IsRead,BodyPreview,HasAttachments&$orderby=ReceivedDateTime%20desc",
+            "{API}/mailfolders/{}/messages?$top={count}&$select={LIST_FIELDS}&$orderby=ReceivedDateTime%20desc",
             encode(folder_id)
+        );
+        Ok(
+            serde_json::from_value::<Page<Mail>>(self.request("GET", &url, json!({}), None)?)?
+                .value,
+        )
+    }
+
+    /// Searches all folders, the way Outlook's search box does; best matches first.
+    pub fn search(&mut self, query: &str, count: usize) -> Result<Vec<Mail>> {
+        let url = format!(
+            "{API}/messages?$search={}&$top={count}&$select={LIST_FIELDS}",
+            encode(&search_term(query))
         );
         Ok(
             serde_json::from_value::<Page<Mail>>(self.request("GET", &url, json!({}), None)?)?
@@ -426,6 +445,11 @@ pub fn parse_recipients(input: &str) -> std::result::Result<Vec<String>, String>
     }
 }
 
+/// `$search` takes one quoted string; a quote typed by the user would end it early.
+fn search_term(query: &str) -> String {
+    format!("\"{}\"", query.replace('"', " ").trim())
+}
+
 /// Percent-encodes a message id for a URL path (ids are base64 and may hold `/`, `+` and `=`).
 fn encode(id: &str) -> String {
     id.bytes()
@@ -489,6 +513,12 @@ mod tests {
         assert_eq!(day_group(&at, day(2026, 12, 28)), "zo 20 dec");
         assert_eq!(day_group(&at, day(2027, 2, 1)), "zo 20 dec 2026");
         assert_eq!(long_time(&at, " · "), "zo 20 dec · 09:41");
+    }
+
+    #[test]
+    fn quotes_search_terms() {
+        assert_eq!(search_term(" offerte \"Feka\" "), "\"offerte  Feka\"");
+        assert_eq!(encode(&search_term("a b")), "%22a%20b%22");
     }
 
     #[test]
