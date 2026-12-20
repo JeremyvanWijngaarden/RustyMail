@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use base64::Engine;
 use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveDateTime};
 use rust_i18n::t;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::browser::{self, Cdp, Result};
@@ -79,7 +79,7 @@ impl Attachment {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Folder {
     pub id: String,
@@ -88,12 +88,12 @@ pub struct Folder {
     pub unread_item_count: u32,
     #[serde(default)]
     child_folder_count: u32,
-    /// How deep it is nested; top-level folders are 0.
-    #[serde(skip)]
+    /// How deep it is nested; top-level folders are 0. Outlook never sends it; the cache keeps it.
+    #[serde(default)]
     pub depth: usize,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Mail {
     pub id: String,
@@ -114,7 +114,7 @@ pub struct Mail {
     flag: Option<Flag>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct Flag {
     flag_status: String,
@@ -124,13 +124,13 @@ struct Flag {
 const LIST_FIELDS: &str =
     "Subject,From,ReceivedDateTime,IsRead,BodyPreview,HasAttachments,ParentFolderId,Flag";
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct Sender {
     email_address: Address,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct Address {
     name: Option<String>,

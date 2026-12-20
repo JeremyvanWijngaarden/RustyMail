@@ -75,6 +75,7 @@ RustyMail starts a Chromium browser with its own profile and controls it over th
 
 - Your session stays in RustyMail's own browser profile. No tokens are written anywhere else.
 - No debugging port is opened, so other programs on your computer can't connect to the browser.
+- Your folders and the newest 200 messages of each opened folder (sender, subject, preview; no bodies) are kept in `~/.local/share/rustymail/cache`, readable only by you, so the list shows at once on the next start.
 
 This approach comes from [Rusty Teams](https://github.com/danieldaeschle/rusty-teams).
 

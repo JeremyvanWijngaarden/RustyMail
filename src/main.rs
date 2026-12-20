@@ -1,4 +1,5 @@
 mod browser;
+mod cache;
 mod calendar;
 mod html;
 mod outlook;
@@ -401,7 +402,12 @@ enum Message {
 
 fn boot() -> (App, Task<Message>) {
     let place = update::place();
+    let folders = cache::folders();
+    let folder = folders.first().map(|folder| folder.id.clone());
     let app = App {
+        mails: folder.as_deref().map(cache::mails).unwrap_or_default(),
+        folders,
+        folder,
         place,
         offer: match place {
             update::Place::Loose => Offer::Install,
@@ -656,9 +662,15 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::Folders(Ok(folders)) => {
-            let first = folders.first().map(|folder| folder.id.clone());
+            cache::save_folders(&folders);
+            // A folder picked from the cache while connecting stays picked, if it still exists.
+            let pick = app
+                .folder
+                .clone()
+                .filter(|id| folders.iter().any(|folder| &folder.id == id))
+                .or_else(|| folders.first().map(|folder| folder.id.clone()));
             app.folders = folders;
-            first.map_or_else(Task::none, |id| update(app, Message::SelectFolder(id)))
+            pick.map_or_else(Task::none, |id| update(app, Message::SelectFolder(id)))
         }
         Message::ToggleFolder(id) => {
             if !app.expanded.remove(&id) {
@@ -667,17 +679,18 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::SelectFolder(id) => {
+            app.folder = Some(id.clone());
+            app.searching = None;
+            app.search.clear();
+            app.mails = cache::mails(&id);
+            app.loading_more = false;
+            app.all_loaded = false;
+            app.open = None;
+            // Before the connection only the cache shows; Folders selects it again once connected.
             let Some(session) = &app.session else {
                 return Task::none();
             };
             app.status = t!("status.loading_messages").into();
-            app.folder = Some(id.clone());
-            app.searching = None;
-            app.search.clear();
-            app.mails.clear();
-            app.loading_more = false;
-            app.all_loaded = false;
-            app.open = None;
             let folder = id.clone();
             Task::perform(
                 session.run(move |outlook| outlook.messages(&folder, 0, FOLDER_SIZE)),
@@ -722,6 +735,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                     }
                     app.mails.extend(fresh);
                     app.status = format!("{} berichten", app.mails.len());
+                    cache::save_mails(&folder, &app.mails);
                 }
                 Err(error) => app.status = t!("status.error", error = error).into(),
             }
@@ -745,6 +759,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             app.refreshing = false;
             match result {
                 Ok((folders, mails)) => {
+                    cache::save_folders(&folders);
                     app.folders = folders;
                     // The user may have switched folders or be searching; then only the counts are new.
                     if app.folder.as_ref() == Some(&folder) && app.searching.is_none() {
@@ -753,6 +768,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                             .filter(|mail| !app.mails.iter().any(|known| known.id == mail.id))
                             .count();
                         app.mails = keep_older_pages(mails, &app.mails);
+                        cache::save_mails(&folder, &app.mails);
                         match new {
                             0 => {}
                             1 => app.status = t!("status.new_mail_one").into(),
@@ -768,9 +784,11 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if app.folder.as_ref() == Some(&folder) {
                 match mails {
                     Ok(mails) => {
-                        app.status = format!("{} berichten", mails.len());
                         app.all_loaded = mails.len() < FOLDER_SIZE;
-                        app.mails = mails;
+                        // The cached pages below the first stay, so scrolling goes on from them.
+                        app.mails = keep_older_pages(mails, &app.mails);
+                        app.status = format!("{} berichten", app.mails.len());
+                        cache::save_mails(&folder, &app.mails);
                     }
                     Err(error) => app.status = t!("status.error", error = error).into(),
                 }
