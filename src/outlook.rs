@@ -18,6 +18,7 @@ const OUTLOOK_HOSTS: [&str; 3] = [
     "outlook.office365.com",
 ];
 const API: &str = "https://outlook.office.com/api/v2.0/me";
+const FOLDER_SELECT: &str = "$select=DisplayName,UnreadItemCount,ChildFolderCount";
 const SIGN_IN_WAIT: Duration = Duration::from_secs(600);
 /// How long a hidden browser may take to show the mailbox with the saved session.
 const HIDDEN_WAIT: Duration = Duration::from_secs(45);
@@ -57,6 +58,11 @@ pub struct Folder {
     pub display_name: String,
     #[serde(default)]
     pub unread_item_count: u32,
+    #[serde(default)]
+    child_folder_count: u32,
+    /// How deep it is nested; top-level folders are 0.
+    #[serde(skip)]
+    pub depth: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -272,23 +278,50 @@ impl Outlook {
         }
     }
 
-    /// Top-level mail folders, the inbox first.
-    /// shortcut: subfolders are not listed; add `childfolders` once someone needs them.
+    /// All mail folders, the inbox first, each followed by its subfolders.
     pub fn folders(&mut self) -> Result<Vec<Folder>> {
-        const SELECT: &str = "$select=DisplayName,UnreadItemCount";
         let inbox: Folder = serde_json::from_value(self.request(
             "GET",
-            &format!("{API}/mailfolders/inbox?{SELECT}"),
+            &format!("{API}/mailfolders/inbox?{FOLDER_SELECT}"),
             json!({}),
             None,
         )?)?;
-        let url = format!("{API}/mailfolders?$top=100&{SELECT}");
-        let mut folders =
+        let url = format!("{API}/mailfolders?$top=100&{FOLDER_SELECT}");
+        let mut top =
             serde_json::from_value::<Page<Folder>>(self.request("GET", &url, json!({}), None)?)?
                 .value;
-        folders.retain(|folder| folder.id != inbox.id);
-        folders.insert(0, inbox);
+        top.retain(|folder| folder.id != inbox.id);
+        top.insert(0, inbox);
+        let mut folders = Vec::new();
+        for folder in top {
+            self.push_with_children(folder, 0, &mut folders)?;
+        }
         Ok(folders)
+    }
+
+    /// One request per folder that has subfolders; folders without any cost nothing.
+    fn push_with_children(
+        &mut self,
+        mut folder: Folder,
+        depth: usize,
+        folders: &mut Vec<Folder>,
+    ) -> Result<()> {
+        folder.depth = depth;
+        let children = (folder.child_folder_count > 0).then(|| {
+            format!(
+                "{API}/mailfolders/{}/childfolders?$top=100&{FOLDER_SELECT}",
+                encode(&folder.id)
+            )
+        });
+        folders.push(folder);
+        if let Some(url) = children {
+            let page: Page<Folder> =
+                serde_json::from_value(self.request("GET", &url, json!({}), None)?)?;
+            for child in page.value {
+                self.push_with_children(child, depth + 1, folders)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn messages(&mut self, folder_id: &str, count: usize) -> Result<Vec<Mail>> {
