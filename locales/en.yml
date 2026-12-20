@@ -191,3 +191,6 @@ settings.cache_hint: "Folders and message lists are kept on this computer so the
 settings.clear_cache: "Clear cache"
 settings.cache_cleared: "Cache cleared"
 settings.cache_clear_failed: "Clearing the cache failed: %{error}"
+settings.notifications: "Notify me of new mail"
+notify.many: "%{count} new messages"
+notify.open: "Open"

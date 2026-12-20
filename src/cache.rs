@@ -29,11 +29,11 @@ fn mails_file(folder_id: &str) -> Option<PathBuf> {
     Some(dir()?.join(format!("mails-{hash}.json")))
 }
 
-fn load<T: DeserializeOwned>(path: Option<PathBuf>) -> Option<T> {
+pub(crate) fn load<T: DeserializeOwned>(path: Option<PathBuf>) -> Option<T> {
     serde_json::from_slice(&fs::read(path?).ok()?).ok()
 }
 
-fn save<T: Serialize + ?Sized>(path: Option<PathBuf>, value: &T) {
+pub(crate) fn save<T: Serialize + ?Sized>(path: Option<PathBuf>, value: &T) {
     let (Some(path), Ok(bytes)) = (path, serde_json::to_vec(value)) else {
         return;
     };
@@ -64,6 +64,16 @@ pub fn clear() -> std::io::Result<()> {
         Some(Err(error)) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
+}
+
+/// When the newest inbox message already notified about arrived, as Outlook writes it, so a
+/// restart notifies only what came in since.
+pub fn seen() -> Option<String> {
+    load(dir().map(|dir| dir.join("seen.json")))
+}
+
+pub fn save_seen(received: &str) {
+    save(dir().map(|dir| dir.join("seen.json")), received);
 }
 
 pub fn folders() -> Vec<Folder> {

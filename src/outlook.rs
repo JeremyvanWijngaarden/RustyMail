@@ -159,6 +159,11 @@ impl Mail {
     }
 
     /// The first words of the body, as Outlook gives them for the message list.
+    /// When it arrived, as Outlook writes it (UTC, ISO 8601).
+    pub fn received(&self) -> &str {
+        &self.received_date_time
+    }
+
     pub fn preview(&self) -> &str {
         self.body_preview.as_deref().unwrap_or_default()
     }
@@ -690,6 +695,26 @@ impl Outlook {
     pub fn messages(&mut self, folder_id: &str, skip: usize, count: usize) -> Result<Vec<Mail>> {
         let url = format!(
             "{API}/mailfolders/{}/messages?$top={count}&$skip={skip}&$select={LIST_FIELDS}&$orderby=ReceivedDateTime%20desc",
+            encode(folder_id)
+        );
+        Ok(
+            serde_json::from_value::<Page<Mail>>(self.request("GET", &url, json!({}), None)?)?
+                .value,
+        )
+    }
+
+    /// The folder's messages received after `since`, newest first, at most 10; without `since`
+    /// only the newest one, to count from.
+    pub fn received_after(&mut self, folder_id: &str, since: Option<&str>) -> Result<Vec<Mail>> {
+        let (top, filter) = match since {
+            Some(since) => (
+                10,
+                format!("&$filter=ReceivedDateTime%20gt%20{}", encode(since)),
+            ),
+            None => (1, String::new()),
+        };
+        let url = format!(
+            "{API}/mailfolders/{}/messages?$top={top}{filter}&$select={LIST_FIELDS}&$orderby=ReceivedDateTime%20desc",
             encode(folder_id)
         );
         Ok(

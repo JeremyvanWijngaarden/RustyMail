@@ -25,7 +25,8 @@ RustyMail uses your normal Outlook Web sign-in, so it works with work and school
 - Meeting details with attendees, a join button for Teams meetings, and accept, maybe or decline
 - Edit your own events: title, time, place or Teams, attendees, description, reminder and status
 - Delete events (attendees of your own meetings get a cancellation)
-- Checks for new mail every minute
+- Checks for new mail every 30 seconds, with a desktop notification for new inbox mail (off in Settings)
+- Scroll down to load older mail; the last known lists show at once on start
 - Light and dark theme, following your system
 - Installs itself into your menu and updates itself from GitHub releases, with no root needed
 

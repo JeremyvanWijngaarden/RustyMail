@@ -2,7 +2,9 @@ mod browser;
 mod cache;
 mod calendar;
 mod html;
+mod notify;
 mod outlook;
+mod settings;
 mod style;
 mod update;
 
@@ -15,7 +17,7 @@ use rust_i18n::t;
 
 use iced::widget::{
     button, column, container, image, mouse_area, rich_text, row, rule, scrollable, space, span,
-    stack, text, text_editor, text_input, tooltip,
+    stack, text, text_editor, text_input, toggler, tooltip,
 };
 use iced::window::{self, Direction};
 use iced::{Alignment, Element, Font, Length, Padding, Subscription, Task, font};
@@ -35,7 +37,7 @@ const PDF_PAGES: usize = 50;
 const UPDATE_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 const SEARCH_FIELD: &str = "search";
 /// shortcut: polls; Outlook Web's own push channel would be instant but is undocumented.
-const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The Outlook session, shared with the worker threads that call it.
 #[derive(Debug, Clone)]
@@ -205,6 +207,11 @@ struct App {
     calendar: bool,
     /// The settings panel is open over the rail.
     settings: bool,
+    prefs: settings::Settings,
+    /// Arrival time of the newest inbox message already notified about; None until counted.
+    seen: Option<String>,
+    /// The window has the keyboard focus: new mail in the inbox on screen needs no notification.
+    focused: bool,
     /// The day the calendar is on; the grid shows it or its week.
     day: chrono::NaiveDate,
     range: calendar::Range,
@@ -323,7 +330,11 @@ enum Message {
     Body(String, Result<MailBody, String>),
     OpenLink(String),
     Tick,
-    Refreshed(String, Result<(Vec<Folder>, Vec<Mail>), String>),
+    /// Folders, the open folder's first page and the inbox mail received since `seen`.
+    Refreshed(String, Result<Refresh, String>),
+    NotificationClicked(Option<notify::Clicked>),
+    Focused(bool),
+    SetNotifications(bool),
     OpenInBrowser,
     /// Downloads an attachment of the open message, then opens it or saves it in Downloads.
     Attachment {
@@ -404,11 +415,16 @@ enum Message {
     },
 }
 
+type Refresh = (Vec<Folder>, Vec<Mail>, Vec<Mail>);
+
 fn boot() -> (App, Task<Message>) {
     let place = update::place();
     let folders = cache::folders();
     let folder = folders.first().map(|folder| folder.id.clone());
     let app = App {
+        prefs: settings::load(),
+        seen: cache::seen(),
+        focused: true,
         mails: folder.as_deref().map(cache::mails).unwrap_or_default(),
         folders,
         folder,
@@ -752,19 +768,33 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             };
             app.refreshing = true;
             let (id, folder) = (folder.clone(), folder.clone());
+            let (inbox, seen) = (
+                app.folders.first().map(|inbox| inbox.id.clone()),
+                app.seen.clone(),
+            );
             Task::perform(
                 session.run(move |outlook| {
-                    Ok((outlook.folders()?, outlook.messages(&id, 0, FOLDER_SIZE)?))
+                    let arrived = match &inbox {
+                        Some(inbox) => outlook.received_after(inbox, seen.as_deref())?,
+                        None => Vec::new(),
+                    };
+                    Ok((
+                        outlook.folders()?,
+                        outlook.messages(&id, 0, FOLDER_SIZE)?,
+                        arrived,
+                    ))
                 }),
                 move |result| Message::Refreshed(folder.clone(), result),
             )
         }
         Message::Refreshed(folder, result) => {
             app.refreshing = false;
+            let mut notify_task = Task::none();
             match result {
-                Ok((folders, mails)) => {
+                Ok((folders, mails, arrived)) => {
                     cache::save_folders(&folders);
                     app.folders = folders;
+                    notify_task = notify_new_mail(app, arrived);
                     // The user may have switched folders or be searching; then only the counts are new.
                     if app.folder.as_ref() == Some(&folder) && app.searching.is_none() {
                         let new = mails
@@ -782,7 +812,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 }
                 Err(error) => app.status = t!("status.refresh_failed", error = error).into(),
             }
-            Task::none()
+            notify_task
         }
         Message::Mails(folder, mails) => {
             if app.folder.as_ref() == Some(&folder) {
@@ -1130,6 +1160,29 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             done: Err(error), ..
         } => {
             app.status = t!("status.mark_read_failed", error = error).into();
+            Task::none()
+        }
+        Message::NotificationClicked(None) => Task::none(),
+        Message::NotificationClicked(Some(clicked)) => {
+            let mut tasks = vec![window::latest().and_then(window::gain_focus)];
+            app.calendar = false;
+            if let Some(inbox) = app.folders.first().map(|inbox| inbox.id.clone())
+                && (app.folder.as_ref() != Some(&inbox) || app.searching.is_some())
+            {
+                tasks.push(update(app, Message::SelectFolder(inbox)));
+            }
+            if let notify::Clicked::Mail(id) = clicked {
+                tasks.push(update(app, Message::Open(id)));
+            }
+            Task::batch(tasks)
+        }
+        Message::Focused(focused) => {
+            app.focused = focused;
+            Task::none()
+        }
+        Message::SetNotifications(on) => {
+            app.prefs.notifications = on;
+            settings::save(&app.prefs);
             Task::none()
         }
         Message::ToggleSettings => {
@@ -1567,7 +1620,7 @@ fn view(app: &App) -> Element<'_, Message> {
         row![rail_view(app, c), vline(), panes.height(Length::Fill)].height(Length::Fill),
     ];
     let content: Element<'_, Message> = if app.settings {
-        stack![content, settings_view(c)].into()
+        stack![content, settings_view(app.prefs, c)].into()
     } else {
         content.into()
     };
@@ -1582,7 +1635,7 @@ fn view(app: &App) -> Element<'_, Message> {
 }
 
 /// A small panel beside the rail's settings button.
-fn settings_view<'a>(c: Colors) -> Element<'a, Message> {
+fn settings_view<'a>(prefs: settings::Settings, c: Colors) -> Element<'a, Message> {
     let panel = container(
         column![
             row![
@@ -1598,6 +1651,16 @@ fn settings_view<'a>(c: Colors) -> Element<'a, Message> {
                 ),
             ]
             .align_y(Alignment::Center),
+            row![
+                text(t!("settings.notifications")).size(13),
+                space::horizontal(),
+                toggler(prefs.notifications)
+                    .on_toggle(Message::SetNotifications)
+                    .size(22)
+                    .style(style::switch(c)),
+            ]
+            .align_y(Alignment::Center),
+            rule::horizontal(1).style(style::line(c)),
             text(t!("settings.cache_hint")).size(12).color(c.muted),
             button(
                 container(
@@ -2109,6 +2172,34 @@ fn list_view(app: &App, c: Colors) -> Element<'_, Message> {
 /// A refresh fetches only the first page; the pages scrolled in below it stay, from the
 /// fresh page's oldest message on. Without that message among them the list is just the page.
 /// shortcut: mail deleted elsewhere below the first page stays listed until the folder is reopened.
+/// Counts inbox mail that `Tick` found arrived since `seen`, and notifies about the unread ones,
+/// unless the inbox is on screen in the focused window. The first count only sets the mark.
+fn notify_new_mail(app: &mut App, arrived: Vec<Mail>) -> Task<Message> {
+    let Some(newest) = arrived.first() else {
+        return Task::none();
+    };
+    let first_count = app.seen.is_none();
+    app.seen = Some(newest.received().to_owned());
+    cache::save_seen(newest.received());
+    let inbox = app.folders.first().map(|inbox| &inbox.id);
+    let watching =
+        app.focused && !app.calendar && app.searching.is_none() && app.folder.as_ref() == inbox;
+    let unread: Vec<Mail> = arrived.into_iter().filter(|mail| !mail.is_read).collect();
+    if first_count || watching || !app.prefs.notifications || unread.is_empty() {
+        return Task::none();
+    }
+    Task::batch(
+        notify::for_new_mail(&unread)
+            .into_iter()
+            .map(|(notification, clicked)| {
+                Task::perform(
+                    background(move || notify::show(notification, clicked)),
+                    Message::NotificationClicked,
+                )
+            }),
+    )
+}
+
 fn keep_older_pages(fresh: Vec<Mail>, known: &[Mail]) -> Vec<Mail> {
     let Some(last) = fresh.last().filter(|_| fresh.len() == FOLDER_SIZE) else {
         return fresh; // a short page is the whole folder
@@ -2962,7 +3053,12 @@ fn subscription(app: &App) -> Subscription<Message> {
         Some(_) => iced::time::every(REFRESH_EVERY).map(|_| Message::Tick),
         None => Subscription::none(),
     };
-    Subscription::batch([theme, keys, updates, refresh])
+    let focus = iced::window::events().filter_map(|(_, event)| match event {
+        window::Event::Focused => Some(Message::Focused(true)),
+        window::Event::Unfocused => Some(Message::Focused(false)),
+        _ => None,
+    });
+    Subscription::batch([theme, keys, updates, refresh, focus])
 }
 
 /// Ctrl+K jumps to search; Esc leaves the search results.
