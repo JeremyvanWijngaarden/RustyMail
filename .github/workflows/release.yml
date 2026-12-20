@@ -18,14 +18,14 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      # The app compares its own version with the tag; a mismatch would offer the same update forever.
-      - name: Tag matches Cargo.toml
+      # The app compares its own version with the tag; a mismatch would offer the same update forever,
+      # so the tag is the source of truth and Cargo.toml follows it.
+      - name: Version from tag
         run: |
-          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml" >&2
-            exit 1
-          fi
+          version="${GITHUB_REF_NAME#v}"
+          sed -i "0,/^version = .*/s//version = \"$version\"/" Cargo.toml
+          cargo update --workspace
+          grep -m1 '^version' Cargo.toml
 
       - name: Build
         run: cargo build --release --locked
