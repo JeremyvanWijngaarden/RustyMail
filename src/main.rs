@@ -1,14 +1,16 @@
 mod browser;
+mod html;
 mod outlook;
 
 use std::sync::{Arc, Mutex};
 
 use iced::widget::{
-    button, column, container, row, rule, scrollable, text, text_editor, text_input,
+    button, column, container, rich_text, row, rule, scrollable, span, text, text_editor,
+    text_input,
 };
 use iced::{Element, Font, Length, Task, font};
 
-use outlook::{Folder, Mail, Outlook};
+use outlook::{Folder, Mail, MailBody, Outlook};
 
 const FOLDER_SIZE: usize = 50;
 
@@ -50,6 +52,9 @@ fn background<T: Send + 'static>(
 /// A new mail, or a reply when `reply_to` holds the id of the message answered.
 struct Compose {
     reply_to: Option<String>,
+    /// For a reply: who wrote the original and when, and its text, shown under the editor.
+    quote_header: String,
+    quote: String,
     to: String,
     subject: String,
     body: text_editor::Content,
@@ -65,7 +70,9 @@ struct App {
     folder: Option<String>,
     mails: Vec<Mail>,
     open: Option<String>,
-    body: String,
+    body: Vec<html::Span>,
+    /// The original HTML of the open message, for "Openen in browser".
+    body_html: Option<String>,
 }
 
 impl App {
@@ -84,7 +91,9 @@ enum Message {
     SelectFolder(String),
     Mails(String, Result<Vec<Mail>, String>),
     Open(String),
-    Body(String, Result<String, String>),
+    Body(String, Result<MailBody, String>),
+    OpenLink(String),
+    OpenInBrowser,
     MarkedRead {
         folder: String,
         mail: String,
@@ -163,7 +172,8 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 return Task::none();
             };
             app.open = Some(id.clone());
-            app.body = "Laden…".into();
+            app.body = plain_spans("Laden…");
+            app.body_html = None;
             let Some(mail) = app.open_mail() else {
                 return Task::none();
             };
@@ -188,8 +198,37 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::batch([body, mark])
         }
         Message::Body(id, body) => {
+            let (spans, original) = match body {
+                Ok(MailBody {
+                    html: true,
+                    content,
+                }) => (html::render(&content), Some(content)),
+                Ok(MailBody { content, .. }) => (plain_spans(&content), None),
+                Err(error) => (plain_spans(&format!("Fout: {error}")), None),
+            };
+            // A reply opened while the original was still loading gets its quote now.
+            if let Some(compose) = &mut app.compose
+                && compose.reply_to.as_ref() == Some(&id)
+            {
+                compose.quote = html::plain(&spans);
+            }
             if app.open.as_ref() == Some(&id) {
-                app.body = body.unwrap_or_else(|error| format!("Fout: {error}"));
+                app.body = spans;
+                app.body_html = original;
+            }
+            Task::none()
+        }
+        Message::OpenLink(url) => {
+            if let Err(error) = open_link(&url) {
+                app.status = format!("Kon link niet openen: {error}");
+            }
+            Task::none()
+        }
+        Message::OpenInBrowser => {
+            if let Some(html) = &app.body_html
+                && let Err(error) = open_html(html)
+            {
+                app.status = format!("Kon niet openen in browser: {error}");
             }
             Task::none()
         }
@@ -209,6 +248,8 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::NewMail => {
             app.compose.get_or_insert_with(|| Compose {
                 reply_to: None,
+                quote_header: String::new(),
+                quote: String::new(),
                 to: String::new(),
                 subject: String::new(),
                 body: text_editor::Content::new(),
@@ -220,6 +261,8 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if let Some(mail) = app.open_mail() {
                 app.compose = Some(Compose {
                     reply_to: Some(mail.id.clone()),
+                    quote_header: format!("Van: {} · {}", mail.sender(), mail.received()),
+                    quote: html::plain(&app.body),
                     to: mail.sender().to_owned(),
                     subject: format!("RE: {}", mail.subject()),
                     body: text_editor::Content::new(),
@@ -336,11 +379,15 @@ fn view(app: &App) -> Element<'_, Message> {
         (None, Some(mail)) => column![
             row![
                 text(mail.subject()).size(20).font(bold).width(Length::Fill),
+                button("Openen in browser")
+                    .style(button::secondary)
+                    .on_press_maybe(app.body_html.as_ref().map(|_| Message::OpenInBrowser)),
                 button("Beantwoorden").on_press(Message::Reply),
-            ],
+            ]
+            .spacing(8),
             text(format!("{} · {}", mail.sender(), mail.received())).size(12),
             rule::horizontal(1),
-            scrollable(text(&app.body)).height(Length::Fill),
+            scrollable(body_view(&app.body)).height(Length::Fill),
         ]
         .spacing(8)
         .into(),
@@ -367,6 +414,91 @@ fn view(app: &App) -> Element<'_, Message> {
     .into()
 }
 
+fn plain_spans(text: &str) -> Vec<html::Span> {
+    vec![html::Span {
+        text: text.to_owned(),
+        ..html::Span::default()
+    }]
+}
+
+fn body_view(spans: &[html::Span]) -> Element<'_, Message> {
+    let spans: Vec<_> = spans
+        .iter()
+        .map(|part| {
+            let font = Font {
+                weight: if part.bold {
+                    font::Weight::Bold
+                } else {
+                    font::Weight::Normal
+                },
+                style: if part.italic {
+                    font::Style::Italic
+                } else {
+                    font::Style::Normal
+                },
+                ..Font::DEFAULT
+            };
+            span(part.text.as_str())
+                .font(font)
+                .size(if part.heading { 20 } else { 15 })
+                .underline(part.link.is_some())
+                .link_maybe(part.link.clone())
+        })
+        .collect();
+    rich_text(spans).on_link_click(Message::OpenLink).into()
+}
+
+/// Opens an http(s) or mailto link in the user's own browser or mail handler.
+fn open_link(url: &str) -> std::io::Result<()> {
+    if !html::is_safe_link(url) {
+        return Err(std::io::Error::other(
+            "alleen http-, https- en mailto-links",
+        ));
+    }
+    open_externally(std::ffi::OsStr::new(url))
+}
+
+/// Writes the mail's HTML to a private file and opens it in the default browser.
+/// Scripts stay off; remote images do load there, as in Outlook Web.
+fn open_html(html: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("rustymail");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = dir.join(format!("mail-{stamp}.html"));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    file.write_all(
+        b"<!DOCTYPE html><meta charset=\"utf-8\">\
+          <meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'; object-src 'none'\">",
+    )?;
+    file.write_all(html.as_bytes())?;
+    open_externally(path.as_os_str())
+}
+
+fn open_externally(target: &std::ffi::OsStr) -> std::io::Result<()> {
+    let mut child = std::process::Command::new("xdg-open")
+        .arg(target)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || child.wait()); // reap it so no zombie stays behind
+    Ok(())
+}
+
 fn compose_view(compose: &Compose) -> Element<'_, Message> {
     let editable = !compose.sending;
     let header: Element<'_, Message> = if compose.reply_to.is_some() {
@@ -386,12 +518,24 @@ fn compose_view(compose: &Compose) -> Element<'_, Message> {
         .spacing(6)
         .into()
     };
+    let quote: Element<'_, Message> = if compose.reply_to.is_some() {
+        column![
+            rule::horizontal(1),
+            text(&compose.quote_header).size(12),
+            scrollable(text(&compose.quote).size(13)).height(Length::Fill),
+        ]
+        .spacing(6)
+        .height(Length::FillPortion(1))
+        .into()
+    } else {
+        column![].into()
+    };
     column![
         header,
         text_editor(&compose.body)
             .placeholder("Typ je bericht…")
             .on_action(Message::EditBody)
-            .height(Length::Fill),
+            .height(Length::FillPortion(2)),
         row![
             button(if compose.sending {
                 "Versturen…"
@@ -404,6 +548,7 @@ fn compose_view(compose: &Compose) -> Element<'_, Message> {
                 .on_press_maybe(editable.then_some(Message::Discard)),
         ]
         .spacing(8),
+        quote,
     ]
     .spacing(8)
     .into()

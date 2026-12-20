@@ -5,7 +5,9 @@ edition = "2024"
 
 [dependencies]
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+ego-tree = "0.11"
 iced = "0.14.0"
 libc = "0.2.192"
+scraper = "0.29.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

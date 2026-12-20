@@ -41,6 +41,12 @@ struct Page<T> {
     value: Vec<T>,
 }
 
+#[derive(Debug, Clone)]
+pub struct MailBody {
+    pub html: bool,
+    pub content: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Folder {
@@ -223,19 +229,17 @@ impl Outlook {
         )
     }
 
-    /// The message body as plain text (the API converts HTML for us).
-    pub fn body(&mut self, id: &str) -> Result<String> {
+    /// The message body as Outlook stores it: HTML or plain text.
+    pub fn body(&mut self, id: &str) -> Result<MailBody> {
         let url = format!("{API}/messages/{}?$select=Body", encode(id));
-        let message = self.request(
-            "GET",
-            &url,
-            json!({"Prefer": "outlook.body-content-type=\"text\""}),
-            None,
-        )?;
-        Ok(message["Body"]["Content"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned())
+        let message = self.request("GET", &url, json!({}), None)?;
+        let body = &message["Body"];
+        Ok(MailBody {
+            html: body["ContentType"]
+                .as_str()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("html")),
+            content: body["Content"].as_str().unwrap_or_default().to_owned(),
+        })
     }
 
     /// Sends a new plain-text mail; Outlook keeps a copy in Sent Items.
