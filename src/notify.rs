@@ -1,6 +1,8 @@
 //! Desktop notifications for new inbox mail through `org.freedesktop.Notifications`, as Rusty
 //! Teams does on Linux (its ADR 0015): the desktop shows them and applies its Do not disturb.
+//! Once their mail reads as read they are withdrawn from the desktop's history (its ADR 0026).
 
+use iced::futures::{SinkExt, Stream};
 use notify_rust::{Hint, Notification};
 use rust_i18n::t;
 
@@ -17,8 +19,18 @@ pub enum Clicked {
     Mail(String),
 }
 
-/// The notifications for `mails` (newest first), each with what its click opens.
-pub fn for_new_mail(mails: &[Mail]) -> Vec<(Notification, Clicked)> {
+/// What became of a shown notification.
+#[derive(Debug, Clone)]
+pub enum Event {
+    /// On screen with this id, about these mails.
+    Shown(Vec<String>, u32),
+    /// Clicked or closed: gone from the desktop.
+    Ended(u32, Option<Clicked>),
+}
+
+/// The notifications for `mails` (newest first): each with the mails it is about and what its
+/// click opens.
+pub fn for_new_mail(mails: &[Mail]) -> Vec<(Notification, Vec<String>, Clicked)> {
     if mails.len() > ONE_EACH_UP_TO {
         let senders: Vec<_> = mails
             .iter()
@@ -27,14 +39,20 @@ pub fn for_new_mail(mails: &[Mail]) -> Vec<(Notification, Clicked)> {
             .collect();
         let body = format!("{}…", senders.join(", "));
         let summary = t!("notify.many", count = mails.len());
-        return vec![(base(&summary, &body), Clicked::Inbox)];
+        let ids = mails.iter().map(|mail| mail.id.clone()).collect();
+        return vec![(base(&summary, &body), ids, Clicked::Inbox)];
     }
     mails
         .iter()
         .map(|mail| {
             let preview = crate::style::clip(mail.preview(), PREVIEW_CHARS);
             let body = format!("{}\n{preview}", mail.subject());
-            (base(&mail.sender(), &body), Clicked::Mail(mail.id.clone()))
+            let ids = vec![mail.id.clone()];
+            (
+                base(&mail.sender(), &body),
+                ids,
+                Clicked::Mail(mail.id.clone()),
+            )
         })
         .collect()
 }
@@ -61,13 +79,45 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// Shows it, then waits until it is clicked or closed: run it on a worker thread.
-/// `None` without a notification service or when it was closed unclicked.
-pub fn show(notification: Notification, clicked: Clicked) -> Option<Clicked> {
-    let handle = notification.show().ok()?;
-    let mut opened = false;
-    handle.wait_for_action(|action| opened = action == "default");
-    opened.then_some(clicked)
+/// Shows it and tells its id, then tells when it is clicked or closed. Nothing without a
+/// notification service.
+pub fn run(
+    notification: Notification,
+    mails: Vec<String>,
+    clicked: Clicked,
+) -> impl Stream<Item = Event> {
+    iced::stream::channel(2, async move |mut events| {
+        let Some(handle) = crate::background(move || notification.show().ok()).await else {
+            return;
+        };
+        let id = handle.id();
+        let _ = events.send(Event::Shown(mails, id)).await;
+        let opened = crate::background(move || {
+            let mut opened = false;
+            handle.wait_for_action(|action| opened = action == "default");
+            opened
+        })
+        .await;
+        let _ = events
+            .send(Event::Ended(id, opened.then_some(clicked)))
+            .await;
+    })
+}
+
+/// Takes the notification off the screen and out of the desktop's history. Blocks briefly.
+pub fn withdraw(id: u32) {
+    let _ = zbus::block_on(async {
+        zbus::Connection::session()
+            .await?
+            .call_method(
+                Some("org.freedesktop.Notifications"),
+                "/org/freedesktop/Notifications",
+                Some("org.freedesktop.Notifications"),
+                "CloseNotification",
+                &(id,),
+            )
+            .await
+    });
 }
 
 #[cfg(test)]

@@ -723,6 +723,21 @@ impl Outlook {
         )
     }
 
+    /// Which of these messages are still unread. One gone from the mailbox counts as read; any
+    /// other failure keeps it unread, so a network hiccup withdraws no notification.
+    pub fn unread_among(&mut self, ids: &[String]) -> Vec<String> {
+        ids.iter()
+            .filter(|id| {
+                let url = format!("{API}/messages/{}?$select=IsRead", encode(id));
+                match self.request("GET", &url, json!({}), None) {
+                    Ok(answer) => answer["IsRead"].as_bool() == Some(false),
+                    Err(error) => !error.to_string().starts_with("HTTP 404"),
+                }
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Searches all folders, the way Outlook's search box does; best matches first.
     pub fn search(&mut self, query: &str, count: usize) -> Result<Vec<Mail>> {
         let url = format!(

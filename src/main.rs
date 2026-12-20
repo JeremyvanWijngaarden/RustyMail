@@ -210,6 +210,8 @@ struct App {
     prefs: settings::Settings,
     /// Arrival time of the newest inbox message already notified about; None until counted.
     seen: Option<String>,
+    /// Notifications on the desktop: the mails each is about, and its id there.
+    notified: Vec<(Vec<String>, u32)>,
     /// The window has the keyboard focus: new mail in the inbox on screen needs no notification.
     focused: bool,
     /// The day the calendar is on; the grid shows it or its week.
@@ -330,9 +332,10 @@ enum Message {
     Body(String, Result<MailBody, String>),
     OpenLink(String),
     Tick,
-    /// Folders, the open folder's first page and the inbox mail received since `seen`.
+    /// Folders, the open folder's first page, the inbox mail received since `seen`, and which
+    /// mails of the notifications on screen are still unread.
     Refreshed(String, Result<Refresh, String>),
-    NotificationClicked(Option<notify::Clicked>),
+    Notification(notify::Event),
     Focused(bool),
     SetNotifications(bool),
     OpenInBrowser,
@@ -415,7 +418,7 @@ enum Message {
     },
 }
 
-type Refresh = (Vec<Folder>, Vec<Mail>, Vec<Mail>);
+type Refresh = (Vec<Folder>, Vec<Mail>, Vec<Mail>, Vec<String>);
 
 fn boot() -> (App, Task<Message>) {
     let place = update::place();
@@ -772,16 +775,23 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 app.folders.first().map(|inbox| inbox.id.clone()),
                 app.seen.clone(),
             );
+            let watched: Vec<String> = app
+                .notified
+                .iter()
+                .flat_map(|(mails, _)| mails.clone())
+                .collect();
             Task::perform(
                 session.run(move |outlook| {
                     let arrived = match &inbox {
                         Some(inbox) => outlook.received_after(inbox, seen.as_deref())?,
                         None => Vec::new(),
                     };
+                    let unread = outlook.unread_among(&watched);
                     Ok((
                         outlook.folders()?,
                         outlook.messages(&id, 0, FOLDER_SIZE)?,
                         arrived,
+                        unread,
                     ))
                 }),
                 move |result| Message::Refreshed(folder.clone(), result),
@@ -791,10 +801,13 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             app.refreshing = false;
             let mut notify_task = Task::none();
             match result {
-                Ok((folders, mails, arrived)) => {
+                Ok((folders, mails, arrived, unread)) => {
                     cache::save_folders(&folders);
                     app.folders = folders;
-                    notify_task = notify_new_mail(app, arrived);
+                    notify_task = Task::batch([
+                        withdraw_read(app, |mail| !unread.iter().any(|id| id == mail)),
+                        notify_new_mail(app, arrived),
+                    ]);
                     // The user may have switched folders or be searching; then only the counts are new.
                     if app.folder.as_ref() == Some(&folder) && app.searching.is_none() {
                         let new = mails
@@ -1014,7 +1027,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if let Some(folder) = app.folders.iter_mut().find(|known| known.id == folder) {
                 folder.unread_item_count = folder.unread_item_count.saturating_sub(1);
             }
-            Task::none()
+            withdraw_read(app, |read| read == mail)
         }
         Message::NewMail => {
             app.compose
@@ -1162,8 +1175,19 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             app.status = t!("status.mark_read_failed", error = error).into();
             Task::none()
         }
-        Message::NotificationClicked(None) => Task::none(),
-        Message::NotificationClicked(Some(clicked)) => {
+        Message::Notification(notify::Event::Shown(mails, id)) => {
+            app.notified.push((mails, id));
+            // As Rusty Teams: at most this many remembered; older ones stay in the history.
+            if app.notified.len() > 200 {
+                app.notified.remove(0);
+            }
+            Task::none()
+        }
+        Message::Notification(notify::Event::Ended(id, clicked)) => {
+            app.notified.retain(|(_, known)| *known != id);
+            let Some(clicked) = clicked else {
+                return Task::none();
+            };
             let mut tasks = vec![window::latest().and_then(window::gain_focus)];
             app.calendar = false;
             if let Some(inbox) = app.folders.first().map(|inbox| inbox.id.clone())
@@ -2191,12 +2215,24 @@ fn notify_new_mail(app: &mut App, arrived: Vec<Mail>) -> Task<Message> {
     Task::batch(
         notify::for_new_mail(&unread)
             .into_iter()
-            .map(|(notification, clicked)| {
-                Task::perform(
-                    background(move || notify::show(notification, clicked)),
-                    Message::NotificationClicked,
+            .map(|(notification, mails, clicked)| {
+                Task::run(
+                    notify::run(notification, mails, clicked),
+                    Message::Notification,
                 )
             }),
+    )
+}
+
+/// Withdraws the notifications whose mails all count as `read` now.
+fn withdraw_read(app: &mut App, read: impl Fn(&str) -> bool) -> Task<Message> {
+    let (done, kept) = std::mem::take(&mut app.notified)
+        .into_iter()
+        .partition::<Vec<_>, _>(|(mails, _)| mails.iter().all(|mail| read(mail)));
+    app.notified = kept;
+    Task::batch(
+        done.into_iter()
+            .map(|(_, id)| Task::future(background(move || notify::withdraw(id))).discard()),
     )
 }
 
