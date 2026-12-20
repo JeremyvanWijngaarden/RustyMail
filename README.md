@@ -1,0 +1,63 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.png">
+  <img alt="RustyMail: a fast, native Outlook client for Linux" src="docs/banner-light.png">
+</picture>
+
+# RustyMail
+
+A fast, native Outlook client for Linux, written in Rust with [iced](https://iced.rs).
+
+RustyMail uses your normal Outlook Web sign-in, so it works with work and school Microsoft 365 accounts. You don't need an app registration or admin consent.
+
+## Features
+
+- Folders and subfolders, with unread counts
+- Search
+- Read mail with a clean HTML rendering, and open links in your browser
+- Attachments, including a built-in PDF viewer
+- New mail, reply, reply all and forward
+- Archive, delete and flag
+- Checks for new mail every minute
+- Light and dark theme, following your system
+- Installs itself into your menu and updates itself from GitHub releases, with no root needed
+
+## Install
+
+Download `rustymail-linux-amd64` from the [latest release](https://github.com/JeremyvanWijngaarden/RustyMail/releases/latest), then:
+
+```sh
+chmod +x rustymail-linux-amd64
+./rustymail-linux-amd64
+```
+
+On first start it offers to install itself to `~/.local/share/rustymail` and add a menu entry. From then on it updates itself.
+
+**Requirements:** Linux x86_64 and a Chromium-based browser (Google Chrome, Chromium, …). To use a browser that isn't on your `PATH`, set `RUSTYMAIL_BROWSER=/path/to/browser`.
+
+### Build from source
+
+```sh
+cargo build --release
+./target/release/RustyMail
+```
+
+## How it works
+
+RustyMail starts a Chromium browser with its own profile and controls it over the DevTools protocol, through a pipe rather than a network port. You sign in to Outlook once in that browser. RustyMail then talks to Outlook through that session and draws everything itself.
+
+- Your session stays in RustyMail's own browser profile. No tokens are written anywhere else.
+- No debugging port is opened, so other programs on your computer can't connect to the browser.
+
+This approach comes from [Rusty Teams](https://github.com/danieldaeschle/rusty-teams).
+
+## Status
+
+Early, but in daily use. The interface is currently in Dutch.
+
+## Disclaimer
+
+RustyMail is an unofficial project and is not affiliated with or endorsed by Microsoft. It relies on Outlook Web's internal behaviour, which can change without notice. Check your organisation's policy before you use it on a work account. Use at your own risk.
+
+## License
+
+[MIT](LICENSE)
