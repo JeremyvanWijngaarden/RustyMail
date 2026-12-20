@@ -256,20 +256,23 @@ pub struct NewEvent {
     pub show_as: &'static str,
 }
 
+/// A local time as Outlook takes it: in UTC, except an all-day date, which stays as it is.
+fn utc_time(time: NaiveDateTime, all_day: bool) -> Result<Value> {
+    let utc = if all_day {
+        time
+    } else {
+        to_utc(time).ok_or("that time does not exist here")?
+    };
+    Ok(json!({"DateTime": utc.format("%Y-%m-%dT%H:%M:%S").to_string(), "TimeZone": "UTC"}))
+}
+
+fn to_utc(time: NaiveDateTime) -> Option<NaiveDateTime> {
+    Some(time.and_local_timezone(Local).earliest()?.naive_utc())
+}
+
 /// The REST body for a new event: times in UTC, an all-day event from midnight to midnight.
 fn event_body(event: &NewEvent) -> Result<Value> {
-    const FORMAT: &str = "%Y-%m-%dT%H:%M:%S";
-    let when = |time: NaiveDateTime| -> Result<Value> {
-        let utc = if event.all_day {
-            time
-        } else {
-            time.and_local_timezone(Local)
-                .earliest()
-                .ok_or("that time does not exist here")?
-                .naive_utc()
-        };
-        Ok(json!({"DateTime": utc.format(FORMAT).to_string(), "TimeZone": "UTC"}))
-    };
+    let when = |time| utc_time(time, event.all_day);
     let attendees: Vec<Value> = event
         .attendees
         .iter()
@@ -358,6 +361,20 @@ impl Event {
             naive.and_local_timezone(Local).earliest()
         } else {
             Some(naive.and_utc().with_timezone(&Local))
+        }
+    }
+
+    /// The subject as stored, empty when there is none.
+    pub fn title(&self) -> &str {
+        self.subject.as_deref().unwrap_or_default()
+    }
+
+    /// Puts a timed event at new local times, as `move_event` did in Outlook.
+    pub fn set_times(&mut self, start: NaiveDateTime, end: NaiveDateTime) {
+        let utc = |time| to_utc(time).map(|utc| utc.format("%Y-%m-%dT%H:%M:%S%.f").to_string());
+        if let (Some(start), Some(end)) = (utc(start), utc(end)) {
+            self.start.date_time = start;
+            self.end.date_time = end;
         }
     }
 
@@ -899,6 +916,14 @@ impl Outlook {
         Ok(())
     }
 
+    /// Moves or resizes a timed event; Outlook tells the attendees.
+    pub fn move_event(&mut self, id: &str, start: NaiveDateTime, end: NaiveDateTime) -> Result<()> {
+        let url = format!("{API}/events/{}", encode(id));
+        let body = json!({"Start": utc_time(start, false)?, "End": utc_time(end, false)?});
+        self.request("PATCH", &url, json!({}), Some(body))?;
+        Ok(())
+    }
+
     /// Deletes an event; for a meeting you organize, Outlook sends the attendees a cancellation.
     pub fn delete_event(&mut self, id: &str) -> Result<()> {
         let url = format!("{API}/events/{}", encode(id));
@@ -1132,6 +1157,11 @@ mod tests {
         assert_eq!(monday_of(day(2026, 12, 20)), day(2026, 12, 14));
         assert_eq!(monday_of(day(2026, 12, 21)), day(2026, 12, 21));
         assert_eq!(all_day.last_day(), Some(day(2026, 12, 25)));
+        let mut moved = event.clone();
+        let start = start.naive_local() + chrono::Duration::days(1);
+        moved.set_times(start, start + chrono::Duration::minutes(45));
+        assert_eq!(moved.starts_at().unwrap().naive_local(), start);
+        assert_eq!(moved.time_range().len(), event.time_range().len());
         assert_eq!(
             range_title(day(2026, 12, 21), day(2026, 12, 25)),
             "21 – 25 december 2026"

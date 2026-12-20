@@ -5,7 +5,7 @@ use iced::widget::{
     button, column, container, mouse_area, opaque, pin, responsive, row, rule, scrollable, space,
     stack, text, text_editor, text_input, toggler,
 };
-use iced::{Alignment, Color, Element, Length, Padding, font};
+use iced::{Alignment, Color, Element, Length, Padding, font, mouse};
 use rust_i18n::t;
 
 use crate::outlook::{self, Calendar, Event, NewEvent};
@@ -520,7 +520,6 @@ pub fn grid(app: &App, c: Colors) -> Element<'_, Message> {
                 c
             ),
         ],
-        // The title gives way when the grid is narrow, so the tabs never spill out.
         container(
             row![
                 text(title)
@@ -535,9 +534,8 @@ pub fn grid(app: &App, c: Colors) -> Element<'_, Message> {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .clip(true),
+        ),
+        space::horizontal(),
         tabs,
     ]
     .spacing(8)
@@ -611,11 +609,15 @@ pub fn grid(app: &App, c: Colors) -> Element<'_, Message> {
             column(chips.map(|event| {
                 let (background, foreground) = tint(c, event);
                 button(
-                    text(style::clip(&event.subject(), 28))
-                        .size(12)
-                        .font(weight(SANS, font::Weight::Semibold))
-                        .color(foreground)
-                        .wrapping(text::Wrapping::None),
+                    container(
+                        text(event.subject())
+                            .size(12)
+                            .font(weight(SANS, font::Weight::Semibold))
+                            .color(foreground)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .width(Length::Fill)
+                    .clip(true),
                 )
                 .width(Length::Fill)
                 .height(22)
@@ -651,6 +653,19 @@ pub fn grid(app: &App, c: Colors) -> Element<'_, Message> {
         }))
         .width(GUTTER)
         .height(total);
+        let pill = moved(app).map(|(_, start, _)| {
+            pin(container(
+                text(start.format("%H:%M").to_string())
+                    .size(10.5)
+                    .color(c.on_accent),
+            )
+            .center(Length::Fixed(18.0))
+            .width(46)
+            .style(style::rounded(c.accent, 5.0)))
+            .x(4)
+            .y((start.hour() as f32 + start.minute() as f32 / 60.0) * HOUR - 9.0)
+        });
+        let gutter = stack![gutter].push(pill).width(GUTTER).height(total);
         let mut columns: Vec<Element<'_, Message>> = vec![gutter.into()];
         for &date in &dates {
             columns.push(rule::vertical(1).style(style::line(c)).into());
@@ -684,7 +699,7 @@ pub fn grid(app: &App, c: Colors) -> Element<'_, Message> {
             .into()
     });
 
-    container(column![
+    let grid = container(column![
         toolbar,
         line(),
         day_head,
@@ -695,8 +710,186 @@ pub fn grid(app: &App, c: Colors) -> Element<'_, Message> {
     ])
     .width(Length::Fill)
     .height(Length::Fill)
-    .style(style::pane(c.panel, c))
-    .into()
+    .style(style::pane(c.panel, c));
+    // Always a stack: wrapping the grid only while dragging would reset its scroll to 00:00.
+    let toast = moved(app).map(|(event, start, _)| move_toast(app, event, start, c));
+    stack![grid].push(toast).into()
+}
+
+/// "Moving Approval workflow test to do 13:00 · 2 attendees get an update", with Esc and Alt.
+fn move_toast<'a>(
+    app: &'a App,
+    event: &'a Event,
+    start: NaiveDateTime,
+    c: Colors,
+) -> Element<'a, Message> {
+    let key = |name: &'static str, label| {
+        row![
+            container(text(name).size(11).font(MONO).color(c.muted))
+                .padding([3, 6])
+                .style(style::boxed(c.panel2, c, 5.0)),
+            text(label).size(12).color(c.muted),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+    };
+    let attendees = app
+        .event_detail
+        .as_ref()
+        .filter(|(id, _)| *id == event.id)
+        .map_or(0, |(_, detail)| detail.attendees.len().saturating_sub(1));
+    let doing = match (app.alt_held, app.moving.as_ref().map(|moving| moving.part)) {
+        (true, _) => t!("calendar.copying"),
+        (_, Some(Part::Body)) => t!("calendar.moving"),
+        _ => t!("calendar.resizing"),
+    };
+    let when = format!(
+        "{} {}",
+        outlook::weekday(start.date()),
+        start.format("%H:%M")
+    );
+    let mut parts = row![
+        icon(icons::CLOCK, 16.0, c.accent),
+        text(doing),
+        text(style::clip(&event.subject(), 32)).font(weight(SANS, font::Weight::Bold)),
+        text(t!("calendar.move_to")),
+        text(when).font(weight(SANS, font::Weight::Bold)),
+    ]
+    .spacing(5)
+    .align_y(Alignment::Center);
+    if attendees > 0 && !app.alt_held {
+        parts = parts.push(text(t!("calendar.attendees_update", count = attendees)).color(c.muted));
+    }
+    let toast = container(
+        row![
+            parts,
+            key("Esc", t!("calendar.key_cancel")),
+            key("Alt", t!("calendar.key_copy")),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    )
+    .padding(Padding {
+        top: 10.0,
+        right: 12.0,
+        bottom: 10.0,
+        left: 14.0,
+    })
+    .style(style::floating(c, c.panel2, 12.0));
+    container(toast)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::End)
+        .padding(20)
+        .into()
+}
+
+/// The face of a block: its times and title, and its place when there is room.
+fn event_face<'a>(
+    event: &'a Event,
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+    height: f32,
+    foreground: Color,
+) -> Element<'a, Message> {
+    let soft = Color {
+        a: 0.85,
+        ..foreground
+    };
+    let title = |subject: String| {
+        text(subject)
+            .size(12.5)
+            .font(weight(SANS, font::Weight::Semibold))
+            .color(foreground)
+    };
+    if height < 40.0 {
+        row![
+            text(start.format("%H:%M").to_string())
+                .size(10.5)
+                .font(MONO)
+                .color(soft),
+            title(style::clip(&event.subject(), 34)).wrapping(text::Wrapping::None),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        column![
+            text(format!("{}–{}", start.format("%H:%M"), end.format("%H:%M")))
+                .size(10.5)
+                .font(MONO)
+                .color(soft),
+            title(event.subject().into_owned()),
+        ]
+        // Below 90 px the title takes the room; a half-cut location line reads as a glitch.
+        .push((height >= 90.0).then(|| {
+            text(style::clip(event.location(), 34))
+                .size(11.5)
+                .color(soft)
+                .wrapping(text::Wrapping::None)
+        }))
+        .into()
+    }
+}
+
+/// Which part of an event is being dragged.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Part {
+    /// The whole event moves, to another time or day.
+    Body,
+    /// The start changes.
+    Top,
+    /// The end changes.
+    Bottom,
+}
+
+/// An event being dragged: where the pointer was first seen in the grid, and where it is now.
+#[derive(Debug, Clone)]
+pub struct Move {
+    pub event: String,
+    pub part: Part,
+    pub anchor: Option<(NaiveDate, f32)>,
+    pub at: Option<(NaiveDate, f32)>,
+}
+
+/// The event being dragged and where it would land, in local time.
+pub fn moved(app: &App) -> Option<(&Event, NaiveDateTime, NaiveDateTime)> {
+    let moving = app.moving.as_ref()?;
+    let event = app.events.iter().find(|event| event.id == moving.event)?;
+    let (start, end) = (
+        event.starts_at()?.naive_local(),
+        event.ends_at()?.naive_local(),
+    );
+    let (days, minutes) = match (moving.anchor, moving.at) {
+        (Some((from_day, from_y)), Some((to_day, to_y))) => {
+            let minutes = ((to_y - from_y) / HOUR * 60.0 / 15.0).round() as i64 * 15;
+            ((to_day - from_day).num_days(), minutes)
+        }
+        _ => (0, 0),
+    };
+    let (start, end) = shifted(start, end, moving.part, days, minutes);
+    Some((event, start, end))
+}
+
+/// New times after dragging `part` by `days` and `minutes`; at least a quarter of an hour stays.
+fn shifted(
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+    part: Part,
+    days: i64,
+    minutes: i64,
+) -> (NaiveDateTime, NaiveDateTime) {
+    let quarter = chrono::Duration::minutes(15);
+    let by = chrono::Duration::minutes(minutes);
+    match part {
+        Part::Body => {
+            let by = chrono::Duration::days(days) + by;
+            (start + by, end + by)
+        }
+        Part::Top => ((start + by).min(end - quarter), end),
+        Part::Bottom => (start, (end + by).max(start + quarter)),
+    }
 }
 
 /// One day of the grid: hour lines behind, each timed event pinned at its time.
@@ -740,76 +933,88 @@ fn day_column<'a>(app: &'a App, date: NaiveDate, c: Colors) -> Element<'a, Messa
     for ((event, &(start, end)), (lane, lanes)) in events.iter().zip(&spans).zip(lanes(&spans)) {
         let height = ((end - start) as f32 / 60.0 * HOUR - 3.0).max(20.0);
         let (background, foreground) = tint(c, event);
-        let soft = Color {
-            a: 0.85,
-            ..foreground
+        let local = |at: Option<chrono::DateTime<Local>>| at.map(|at| at.naive_local());
+        let (Some(from), Some(to)) = (local(event.starts_at()), local(event.ends_at())) else {
+            continue;
         };
-        let time = |at: Option<chrono::DateTime<Local>>| {
-            at.map(|at| at.format("%H:%M").to_string())
-                .unwrap_or_default()
-        };
-        let title = |subject: String| {
-            text(subject)
-                .size(12.5)
-                .font(weight(SANS, font::Weight::Semibold))
-                .color(foreground)
-        };
-        let content: Element<'_, Message> = if height < 40.0 {
-            row![
-                text(time(event.starts_at()))
-                    .size(10.5)
-                    .font(MONO)
-                    .color(soft),
-                title(style::clip(&event.subject(), 34)).wrapping(text::Wrapping::None),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into()
+        let content = event_face(event, from, to, height, foreground);
+        let moving = app
+            .moving
+            .as_ref()
+            .is_some_and(|moving| moving.event == event.id);
+        let open = app.event.as_ref() == Some(&event.id);
+        let hovered = app.hovered_event.as_ref() == Some(&event.id) && app.moving.is_none();
+        let draggable = event.is_organizer && !event.is_cancelled;
+        let ring = if open {
+            (c.accent, 2.0)
+        } else if hovered && draggable {
+            (foreground, 1.0)
         } else {
-            column![
-                text(format!(
-                    "{}–{}",
-                    time(event.starts_at()),
-                    time(event.ends_at())
-                ))
-                .size(10.5)
-                .font(MONO)
-                .color(soft),
-                title(event.subject().into_owned()),
-            ]
-            // Below 90 px the title takes the room; a half-cut location line reads as a glitch.
-            .push((height >= 90.0).then(|| {
-                text(style::clip(event.location(), 34))
-                    .size(11.5)
-                    .color(soft)
-                    .wrapping(text::Wrapping::None)
-            }))
-            .into()
+            (Color::TRANSPARENT, 0.0)
         };
-        let block = button(
+        // The event stays faint at its old place while its ghost moves.
+        let background = if moving {
+            Color {
+                a: 0.35,
+                ..background
+            }
+        } else {
+            background
+        };
+        let face = mouse_area(
             container(content)
-                .height(Length::Fill)
+                .width(Length::Fill)
+                .height(height)
                 .align_y(if height < 40.0 {
                     Alignment::Center
                 } else {
                     Alignment::Start
                 })
-                .clip(true),
+                .padding(if height < 40.0 { [0, 8] } else { [5, 8] })
+                .clip(true)
+                .style(style::event_box(background, ring.0, ring.1, false)),
         )
-        .width(Length::FillPortion(1))
-        .height(height)
-        .padding(if height < 40.0 { [0, 8] } else { [5, 8] })
-        .style(style::event_button(
-            c,
-            background,
-            app.event.as_ref() == Some(&event.id),
-        ))
-        .on_press(Message::OpenEvent(event.id.clone()));
+        .on_press(Message::MoveStart(event.id.clone(), Part::Body))
+        .interaction(if draggable {
+            mouse::Interaction::Grab
+        } else {
+            mouse::Interaction::Pointer
+        });
+        let handle = |part: Part| -> Element<'_, Message> {
+            let bar = container(space())
+                .width(22)
+                .height(6)
+                .style(style::rounded(foreground, 3.0));
+            mouse_area(container(bar).center_x(Length::Fill).height(8))
+                .on_press(Message::MoveStart(event.id.clone(), part))
+                .interaction(mouse::Interaction::ResizingVertically)
+                .into()
+        };
+        let block: Element<'_, Message> = if hovered && draggable {
+            stack![
+                face,
+                column![
+                    handle(Part::Top),
+                    space().height(Length::Fill),
+                    handle(Part::Bottom)
+                ]
+                .height(height)
+            ]
+            .into()
+        } else {
+            face.into()
+        };
+        // Hover is watched around the bars too: over a bar the block itself loses the pointer.
+        let block: Element<'_, Message> = mouse_area(container(block).width(Length::Fill))
+            .on_enter(Message::HoverEvent(Some(event.id.clone())))
+            .on_exit(Message::HoverEvent(None))
+            .into();
+        let block: Element<'_, Message> = container(block).width(Length::FillPortion(1)).into();
         let mut slot: Vec<Element<'_, Message>> = Vec::new();
         if lane > 0 {
             slot.push(space().width(Length::FillPortion(lane as u16)).into());
         }
-        slot.push(block.into());
+        slot.push(block);
         if lanes - lane > 1 {
             slot.push(
                 space()
@@ -842,18 +1047,82 @@ fn day_column<'a>(app: &'a App, date: NaiveDate, c: Colors) -> Element<'a, Messa
         let title = app.draft.as_ref().map_or("", |draft| draft.title.as_str());
         layers.push(
             pin(container(
-                text(title)
-                    .size(12.5)
-                    .font(weight(SANS, font::Weight::Semibold)),
+                container(
+                    text(title)
+                        .size(12.5)
+                        .font(weight(SANS, font::Weight::Semibold)),
+                )
+                .width(Length::Fill)
+                .height((end - start) as f32 / 60.0 * HOUR - 3.0)
+                .padding([5, 8])
+                .clip(true)
+                .style(style::selection(c)),
             )
-            .width(Length::Fill)
-            .height((end - start) as f32 / 60.0 * HOUR - 3.0)
-            .padding([5, 8])
-            .style(style::selection(c)))
-            .x(4)
+            .padding([0, 4]))
             .y(start as f32 / 60.0 * HOUR + 1.0)
             .width(Length::Fill)
             .into(),
+        );
+    }
+
+    if let Some((event, start, end)) = moved(app).filter(|(_, start, _)| start.date() == date) {
+        let (background, foreground) = tint(c, event);
+        let minutes = |at: NaiveDateTime| (at.hour() * 60 + at.minute()) as f32;
+        let top = minutes(start) / 60.0 * HOUR;
+        let bottom = if end.date() > date {
+            HOUR * 24.0
+        } else {
+            minutes(end) / 60.0 * HOUR
+        };
+        let height = (bottom - top - 3.0).max(20.0);
+        layers.push(
+            pin(rule::horizontal(2).style(move |_| rule::Style {
+                color: c.accent,
+                radius: 0.0.into(),
+                fill_mode: rule::FillMode::Full,
+                snap: true,
+            }))
+            .y(top)
+            .width(Length::Fill)
+            .into(),
+        );
+        layers.push(
+            pin(container(
+                container(event_face(event, start, end, height, foreground))
+                    .width(Length::Fill)
+                    .height(height)
+                    .padding(if height < 40.0 { [0, 8] } else { [5, 8] })
+                    .clip(true)
+                    .style(style::event_box(background, c.accent, 2.0, true)),
+            )
+            .padding([0, 4]))
+            .y(top + 1.0)
+            .width(Length::Fill)
+            .into(),
+        );
+        let label = format!(
+            "{} {} – {}",
+            outlook::weekday(date),
+            start.format("%H:%M"),
+            end.format("%H:%M")
+        );
+        layers.push(
+            pin(container(text(label).size(11).color(c.on_accent))
+                .center_y(22)
+                .padding([0, 8])
+                .style(style::rounded(c.accent, 6.0)))
+            .x(8)
+            .y((top - 29.0).max(0.0))
+            .into(),
+        );
+    }
+    if app.moving.is_some() {
+        layers.push(
+            mouse_area(space().width(Length::Fill).height(HOUR * 24.0))
+                .on_move(move |point| Message::GridHover(date, point.y))
+                .on_release(Message::GridRelease)
+                .interaction(mouse::Interaction::Grabbing)
+                .into(),
         );
     }
 
@@ -929,11 +1198,15 @@ fn month_view<'a>(app: &'a App, dates: &[NaiveDate], c: Colors) -> Element<'a, M
                             a: 0.85,
                             ..foreground
                         }),
-                        text(style::clip(&event.subject(), 24))
-                            .size(11.5)
-                            .font(weight(SANS, font::Weight::Semibold))
-                            .color(foreground)
-                            .wrapping(text::Wrapping::None),
+                        container(
+                            text(event.subject())
+                                .size(11.5)
+                                .font(weight(SANS, font::Weight::Semibold))
+                                .color(foreground)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .width(Length::Fill)
+                        .clip(true),
                     ]
                     .spacing(5)
                     .align_y(Alignment::Center),
@@ -1686,6 +1959,27 @@ mod tests {
             vec![(0, 2), (1, 2), (0, 1), (0, 2), (1, 2), (1, 2)]
         );
         assert_eq!(lanes(&[]), vec![]);
+    }
+
+    #[test]
+    fn moving_and_resizing_keep_a_quarter_hour() {
+        let at = |day, hour, minute| {
+            NaiveDate::from_ymd_opt(2026, 12, day)
+                .unwrap()
+                .and_hms_opt(hour, minute, 0)
+                .unwrap()
+        };
+        let (start, end) = (at(23, 15, 0), at(23, 16, 0));
+        assert_eq!(
+            shifted(start, end, Part::Body, 1, -120),
+            (at(24, 13, 0), at(24, 14, 0))
+        );
+        assert_eq!(shifted(start, end, Part::Top, 5, 30), (at(23, 15, 30), end));
+        assert_eq!(shifted(start, end, Part::Top, 0, 90), (at(23, 15, 45), end));
+        assert_eq!(
+            shifted(start, end, Part::Bottom, 0, -90),
+            (start, at(23, 15, 15))
+        );
     }
 
     #[test]

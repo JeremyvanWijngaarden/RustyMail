@@ -262,6 +262,33 @@ pub fn switch(c: Colors) -> impl Fn(&Theme, toggler::Status) -> toggler::Style {
     }
 }
 
+/// An event block: ringed in `ring` (none when transparent), lifted with a shadow while dragged.
+pub fn event_box(
+    background: Color,
+    ring: Color,
+    width: f32,
+    lifted: bool,
+) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(background.into()),
+        border: Border {
+            color: ring,
+            width,
+            radius: 6.0.into(),
+        },
+        shadow: if lifted {
+            iced::Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+                offset: iced::Vector::new(0.0, 16.0),
+                blur_radius: 32.0,
+            }
+        } else {
+            iced::Shadow::default()
+        },
+        ..container::Style::default()
+    }
+}
+
 /// The time being dragged out, or the slot a new event will take.
 pub fn selection(c: Colors) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {

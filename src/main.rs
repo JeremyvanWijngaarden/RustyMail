@@ -217,6 +217,12 @@ struct App {
     drag: Option<calendar::Drag>,
     /// The day and height in the grid under the pointer, where a drag starts.
     hover: Option<(chrono::NaiveDate, f32)>,
+    /// An event being moved or resized.
+    moving: Option<calendar::Move>,
+    /// The event under the pointer, which shows its resize bars.
+    hovered_event: Option<String>,
+    /// Alt is down: a dropped event is copied instead of moved.
+    alt_held: bool,
 }
 
 struct Pdf {
@@ -358,6 +364,11 @@ enum Message {
     /// Opens the new-event form at the next hour.
     NewEvent,
     GridHover(chrono::NaiveDate, f32),
+    /// The pointer went down on an event or one of its resize bars.
+    MoveStart(String, calendar::Part),
+    HoverEvent(Option<String>),
+    AltHeld(bool),
+    EventMoved(Result<(), String>),
     GridPress,
     GridRelease,
     Draft(calendar::Edit),
@@ -535,7 +546,10 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::ClearSearch => {
             // Esc closes a new event or a drag before it touches the search.
-            if app.draft.take().is_some() || app.drag.take().is_some() {
+            if app.draft.take().is_some()
+                || app.drag.take().is_some()
+                || app.moving.take().is_some()
+            {
                 return Task::none();
             }
             app.search.clear();
@@ -1181,8 +1195,42 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if let Some(drag) = &mut app.drag {
                 drag.to = y;
             }
+            if let Some(moving) = &mut app.moving {
+                // The first position seen after the press is where the drag counts from.
+                moving.anchor.get_or_insert((date, y));
+                moving.at = Some((date, y));
+            }
             Task::none()
         }
+        Message::MoveStart(event, part) => {
+            app.draft = None;
+            app.moving = Some(calendar::Move {
+                event,
+                part,
+                anchor: None,
+                at: None,
+            });
+            Task::none()
+        }
+        Message::HoverEvent(event) => {
+            app.hovered_event = event;
+            Task::none()
+        }
+        Message::AltHeld(held) => {
+            app.alt_held = held;
+            Task::none()
+        }
+        Message::EventMoved(done) => match done {
+            Ok(()) => {
+                app.status = t!("status.event_moved").into();
+                Task::none()
+            }
+            Err(error) => {
+                app.status = t!("status.move_failed", error = error).into();
+                // Put it back where Outlook still has it.
+                load_events(app)
+            }
+        },
         Message::GridPress => {
             if let Some((date, y)) = app.hover {
                 app.draft = None;
@@ -1195,6 +1243,9 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::GridRelease => {
+            if app.moving.is_some() {
+                return drop_event(app);
+            }
             let Some(drag) = app.drag.take() else {
                 return Task::none();
             };
@@ -2617,6 +2668,61 @@ fn load_events(app: &mut App) -> Task<Message> {
     )
 }
 
+/// Ends a drag of an event: a click opens it, a drop moves it, or copies it with Alt.
+fn drop_event(app: &mut App) -> Task<Message> {
+    let target = calendar::moved(app).map(|(event, start, end)| {
+        let unmoved = event.starts_at().map(|at| at.naive_local()) == Some(start)
+            && event.ends_at().map(|at| at.naive_local()) == Some(end);
+        let draggable = event.is_organizer && !event.is_cancelled;
+        (event.clone(), start, end, unmoved || !draggable)
+    });
+    let Some(moving) = app.moving.take() else {
+        return Task::none();
+    };
+    let Some((event, start, end, click)) = target else {
+        return Task::none();
+    };
+    if click {
+        return update(app, Message::OpenEvent(moving.event));
+    }
+    let Some(session) = &app.session else {
+        return Task::none();
+    };
+    if app.alt_held {
+        let Some(calendar) = app.calendars.get(event.calendar) else {
+            return Task::none();
+        };
+        let copy = outlook::NewEvent {
+            calendar: calendar.id.clone(),
+            subject: event.title().to_owned(),
+            start,
+            end,
+            all_day: false,
+            teams: false,
+            location: event.location().to_owned(),
+            attendees: Vec::new(),
+            description: String::new(),
+            repeat: None,
+            reminder: event
+                .is_reminder_on
+                .then_some(event.reminder_minutes_before_start),
+            show_as: "Busy",
+        };
+        return Task::perform(
+            session.run(move |outlook| outlook.create_event(&copy)),
+            |done| Message::DraftSaved(done.map(|()| false)),
+        );
+    }
+    let id = moving.event;
+    if let Some(found) = app.events.iter_mut().find(|found| found.id == id) {
+        found.set_times(start, end);
+    }
+    Task::perform(
+        session.run(move |outlook| outlook.move_event(&id, start, end)),
+        Message::EventMoved,
+    )
+}
+
 /// After moving or changing the view: loads again only when other days are on screen.
 fn reload_if_needed(app: &mut App) -> Task<Message> {
     match app.loaded {
@@ -2642,6 +2748,9 @@ fn subscription(app: &App) -> Subscription<Message> {
 /// Ctrl+K jumps to search; Esc leaves the search results.
 fn shortcut(event: iced::keyboard::Event) -> Option<Message> {
     use iced::keyboard::{Event, Key, key::Named};
+    if let Event::ModifiersChanged(modifiers) = event {
+        return Some(Message::AltHeld(modifiers.alt()));
+    }
     let Event::KeyPressed { key, modifiers, .. } = event else {
         return None;
     };
@@ -2676,6 +2785,9 @@ fn main() -> iced::Result {
         })
         .theme(|app: &App| style::theme(app.dark))
         .window(iced::window::Settings {
+            // Rail, calendar sidebar, the grid's toolbar and the event panel all fit from here;
+            // narrower, the toolbar would have to cut the date or the tabs.
+            min_size: Some(iced::Size::new(1440.0, 760.0)),
             platform_specific: iced::window::settings::PlatformSpecific {
                 application_id: update::APP_ID.into(),
                 ..Default::default()
@@ -2683,7 +2795,7 @@ fn main() -> iced::Result {
             ..Default::default()
         })
         .decorations(false)
-        .window_size((1280.0, 820.0))
+        .window_size((1440.0, 900.0))
         .run()
 }
 
