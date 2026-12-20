@@ -339,15 +339,20 @@ impl Outlook {
     }
 
     /// Sends a new plain-text mail; Outlook keeps a copy in Sent Items.
-    pub fn send(&mut self, to: &[String], subject: &str, text: &str) -> Result<()> {
-        let recipients: Vec<Value> = to
-            .iter()
-            .map(|address| json!({"EmailAddress": {"Address": address}}))
-            .collect();
+    pub fn send(
+        &mut self,
+        to: &[String],
+        cc: &[String],
+        bcc: &[String],
+        subject: &str,
+        text: &str,
+    ) -> Result<()> {
         let message = json!({
             "Subject": subject,
             "Body": {"ContentType": "Text", "Content": text},
-            "ToRecipients": recipients,
+            "ToRecipients": recipients(to),
+            "CcRecipients": recipients(cc),
+            "BccRecipients": recipients(bcc),
         });
         let body = json!({"Message": message, "SaveToSentItems": true});
         self.request("POST", &format!("{API}/sendmail"), json!({}), Some(body))?;
@@ -366,11 +371,7 @@ impl Outlook {
     /// Forwards a message with its attachments; `text` goes above the original.
     pub fn forward(&mut self, id: &str, to: &[String], text: &str) -> Result<()> {
         let url = format!("{API}/messages/{}/forward", encode(id));
-        let recipients: Vec<Value> = to
-            .iter()
-            .map(|address| json!({"EmailAddress": {"Address": address}}))
-            .collect();
-        let body = json!({"Comment": text_to_html(text), "ToRecipients": recipients});
+        let body = json!({"Comment": text_to_html(text), "ToRecipients": recipients(to)});
         self.request("POST", &url, json!({}), Some(body))?;
         Ok(())
     }
@@ -452,6 +453,13 @@ fn acquirer_script() -> String {
     format!("{}return acquire;}})", &FETCH[..call_at])
         .replace("__UNSEAL__", UNSEAL)
         .replace("__ASKS_FOR_SIGN_IN__", "() => false") // Teams-specific check, not on Outlook
+}
+
+fn recipients(addresses: &[String]) -> Vec<Value> {
+    addresses
+        .iter()
+        .map(|address| json!({"EmailAddress": {"Address": address}}))
+        .collect()
 }
 
 /// The reply comment is HTML: escape the text and keep its line breaks.

@@ -64,16 +64,83 @@ enum Respond {
     Forward,
 }
 
+/// Which address line of a compose.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Field {
+    To,
+    Cc,
+    Bcc,
+}
+
+/// An address line: finished addresses as chips, and what is still being typed.
+#[derive(Default)]
+struct Recipients {
+    chips: Vec<String>,
+    typing: String,
+}
+
+impl Recipients {
+    /// Turns what is typed into chips; an invalid address stays typed.
+    fn commit(&mut self) -> Result<(), String> {
+        if !self.typing.trim().is_empty() {
+            self.chips.extend(outlook::parse_recipients(&self.typing)?);
+            self.typing.clear();
+        }
+        Ok(())
+    }
+
+    /// Every address, the typed one too, so nobody has to press Enter before sending.
+    fn all(&self) -> Result<Vec<String>, String> {
+        let mut all = self.chips.clone();
+        if !self.typing.trim().is_empty() {
+            all.extend(outlook::parse_recipients(&self.typing)?);
+        }
+        Ok(all)
+    }
+}
+
 /// A new mail, or an answer when `answers` holds how and the id of the original.
 struct Compose {
     answers: Option<(Respond, String)>,
     /// For a reply: who wrote the original and when, and its text, shown under the editor.
     quote_header: String,
     quote: String,
-    to: String,
+    /// For a reply: who it goes to, as Outlook picks them.
+    to_label: String,
+    to: Recipients,
+    cc: Recipients,
+    bcc: Recipients,
+    /// The Cc and Bcc lines are open.
+    copies: bool,
     subject: String,
     body: text_editor::Content,
     sending: bool,
+}
+
+impl Compose {
+    fn new(answers: Option<(Respond, String)>, to_label: String, subject: String) -> Self {
+        Compose {
+            answers,
+            quote_header: String::new(),
+            quote: String::new(),
+            to_label,
+            to: Recipients::default(),
+            cc: Recipients::default(),
+            bcc: Recipients::default(),
+            copies: false,
+            subject,
+            body: text_editor::Content::new(),
+            sending: false,
+        }
+    }
+
+    fn field(&mut self, field: Field) -> &mut Recipients {
+        match field {
+            Field::To => &mut self.to,
+            Field::Cc => &mut self.cc,
+            Field::Bcc => &mut self.bcc,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -159,7 +226,10 @@ enum Message {
     },
     NewMail,
     Respond(Respond),
-    EditTo(String),
+    RecipientInput(Field, String),
+    CommitRecipient(Field),
+    RemoveRecipient(Field, usize),
+    ShowCopies,
     EditSubject(String),
     EditBody(text_editor::Action),
     Send,
@@ -494,15 +564,8 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::NewMail => {
-            app.compose.get_or_insert_with(|| Compose {
-                answers: None,
-                quote_header: String::new(),
-                quote: String::new(),
-                to: String::new(),
-                subject: String::new(),
-                body: text_editor::Content::new(),
-                sending: false,
-            });
+            app.compose
+                .get_or_insert_with(|| Compose::new(None, String::new(), String::new()));
             Task::none()
         }
         Message::Respond(how) => {
@@ -515,7 +578,6 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                     Respond::Forward => (String::new(), "FW"),
                 };
                 app.compose = Some(Compose {
-                    answers: Some((how, mail.id.clone())),
                     quote_header: match mail.received_at() {
                         Some(at) => format!(
                             "Op {} schreef {}:",
@@ -525,17 +587,50 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                         None => format!("{} schreef:", mail.sender()),
                     },
                     quote: html::plain(&app.body),
-                    to,
-                    subject: format!("{prefix}: {}", mail.subject()),
-                    body: text_editor::Content::new(),
-                    sending: false,
+                    ..Compose::new(
+                        Some((how, mail.id.clone())),
+                        to,
+                        format!("{prefix}: {}", mail.subject()),
+                    )
                 });
             }
             Task::none()
         }
-        Message::EditTo(to) => {
+        Message::RecipientInput(field, typed) => {
+            let Some(compose) = &mut app.compose else {
+                return Task::none();
+            };
+            // A comma or semicolon finishes an address, as Enter does.
+            match typed.strip_suffix([',', ';']) {
+                Some(done) => {
+                    compose.field(field).typing = done.to_owned();
+                    update(app, Message::CommitRecipient(field))
+                }
+                None => {
+                    compose.field(field).typing = typed;
+                    Task::none()
+                }
+            }
+        }
+        Message::CommitRecipient(field) => {
+            if let Some(compose) = &mut app.compose
+                && let Err(error) = compose.field(field).commit()
+            {
+                app.status = error;
+            }
+            Task::none()
+        }
+        Message::RemoveRecipient(field, index) => {
+            if let Some(compose) = &mut app.compose
+                && index < compose.field(field).chips.len()
+            {
+                compose.field(field).chips.remove(index);
+            }
+            Task::none()
+        }
+        Message::ShowCopies => {
             if let Some(compose) = &mut app.compose {
-                compose.to = to;
+                compose.copies = true;
             }
             Task::none()
         }
@@ -559,10 +654,18 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             type Job = Box<dyn FnOnce(&mut Outlook) -> browser::Result<()> + Send>;
             let answers = compose.answers.clone();
             // Reply and reply-all go to the original's people; the rest needs typed recipients.
-            let to = match answers {
-                Some((Respond::Reply | Respond::ReplyAll, _)) => Vec::new(),
-                _ => match outlook::parse_recipients(&compose.to) {
-                    Ok(to) => to,
+            let replying = matches!(answers, Some((Respond::Reply | Respond::ReplyAll, _)));
+            let addresses = || -> Result<_, String> {
+                let to = compose.to.all()?;
+                if to.is_empty() {
+                    return Err("vul minstens één ontvanger in".into());
+                }
+                Ok((to, compose.cc.all()?, compose.bcc.all()?))
+            };
+            let (to, cc, bcc) = match replying {
+                true => Default::default(),
+                false => match addresses() {
+                    Ok(addresses) => addresses,
                     Err(error) => {
                         app.status = format!("Niet verzonden: {error}");
                         return Task::none();
@@ -574,7 +677,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 Some((Respond::Reply, id)) => outlook.reply(&id, &text, false),
                 Some((Respond::ReplyAll, id)) => outlook.reply(&id, &text, true),
                 Some((Respond::Forward, id)) => outlook.forward(&id, &to, &text),
-                None => outlook.send(&to, &subject, &text),
+                None => outlook.send(&to, &cc, &bcc, &subject, &text),
             });
             let job = session.run(job);
             compose.sending = true;
@@ -1261,6 +1364,74 @@ fn open_externally(target: &std::ffi::OsStr) -> std::io::Result<()> {
     Ok(())
 }
 
+/// One line of the compose header: a muted label, then its content.
+fn field_row<'a>(label: &'a str, content: Element<'a, Message>, c: Colors) -> Element<'a, Message> {
+    column![
+        container(
+            row![text(label).size(12.5).color(c.muted).width(74), content]
+                .spacing(12)
+                .align_y(Alignment::Center)
+        )
+        .width(Length::Fill)
+        .padding([7, 20]),
+        rule::horizontal(1).style(style::line(c)),
+    ]
+    .into()
+}
+
+/// Address chips with a remove button each, then a field for the next address.
+fn recipients_view(
+    field: Field,
+    recipients: &Recipients,
+    editable: bool,
+    c: Colors,
+) -> Element<'_, Message> {
+    let chips = recipients.chips.iter().enumerate().map(|(index, address)| {
+        container(
+            row![
+                style::avatar(address, 20.0),
+                text(address).size(12.5),
+                button(icon(icons::CLOSE, 12.0, c.muted))
+                    .padding(0)
+                    .style(style::icon_button(c))
+                    .on_press_maybe(editable.then_some(Message::RemoveRecipient(field, index))),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .height(26)
+        .padding(Padding {
+            top: 0.0,
+            right: 8.0,
+            bottom: 0.0,
+            left: 3.0,
+        })
+        .center_y(26)
+        .style(style::boxed(c.panel2, c, 13.0))
+        .into()
+    });
+    let placeholder = if recipients.chips.is_empty() {
+        "Naam@voorbeeld.nl, Enter of ; voor de volgende"
+    } else {
+        ""
+    };
+    let input = text_input(placeholder, &recipients.typing)
+        .on_input_maybe(editable.then_some(move |typed| Message::RecipientInput(field, typed)))
+        .on_submit(Message::CommitRecipient(field))
+        .style(style::bare_input(c))
+        .padding([6, 0])
+        .width(if recipients.chips.is_empty() {
+            Length::Fill
+        } else {
+            Length::Fixed(220.0)
+        });
+    row(chips.chain(std::iter::once(input.into())))
+        .spacing(6)
+        .width(Length::Fill)
+        .wrap()
+        .into()
+}
+
 fn compose_view(compose: &Compose, c: Colors) -> Element<'_, Message> {
     let editable = !compose.sending;
     let how = compose.answers.as_ref().map(|(how, _)| *how);
@@ -1270,28 +1441,33 @@ fn compose_view(compose: &Compose, c: Colors) -> Element<'_, Message> {
         Some(Respond::ReplyAll) => "Allen beantwoorden",
         Some(Respond::Forward) => "Doorsturen",
     };
-    let field = |label: &'static str, content: Element<'static, Message>| -> Element<'_, Message> {
-        column![
-            container(
-                row![text(label).size(12.5).color(c.muted).width(74), content]
-                    .spacing(12)
-                    .align_y(Alignment::Center)
-            )
-            .height(44)
-            .padding([0, 20])
-            .center_y(44),
-            rule::horizontal(1).style(style::line(c)),
-        ]
-        .into()
-    };
+    let field = |label, content| field_row(label, content, c);
     let subject_font = weight(SANS, font::Weight::Semibold);
     let to: Element<'_, Message> = match how {
-        Some(Respond::Reply | Respond::ReplyAll) => text(compose.to.clone()).into(),
-        _ => text_input("Ontvangers, gescheiden door ; of ,", &compose.to)
-            .on_input_maybe(editable.then_some(Message::EditTo))
-            .style(style::bare_input(c))
-            .padding(0)
-            .into(),
+        Some(Respond::Reply | Respond::ReplyAll) => text(&compose.to_label).into(),
+        // Cc and Bcc for new mail; Outlook's forward takes only To.
+        None if !compose.copies => row![
+            recipients_view(Field::To, &compose.to, editable, c),
+            button(text("Cc  Bcc").size(12.5).color(c.muted))
+                .padding([4, 6])
+                .style(style::icon_button(c))
+                .on_press_maybe(editable.then_some(Message::ShowCopies)),
+        ]
+        .align_y(Alignment::Center)
+        .into(),
+        _ => recipients_view(Field::To, &compose.to, editable, c),
+    };
+    let copies: Element<'_, Message> = if compose.copies {
+        column![
+            field("Cc", recipients_view(Field::Cc, &compose.cc, editable, c)),
+            field(
+                "Bcc",
+                recipients_view(Field::Bcc, &compose.bcc, editable, c)
+            ),
+        ]
+        .into()
+    } else {
+        space().height(0).into()
     };
     let subject: Element<'_, Message> = match how {
         None => text_input("Onderwerp", &compose.subject)
@@ -1377,6 +1553,7 @@ fn compose_view(compose: &Compose, c: Colors) -> Element<'_, Message> {
         .center_y(52),
         rule::horizontal(1).style(style::line(c)),
         field("Aan", to),
+        copies,
         field("Onderwerp", subject),
         text_editor(&compose.body)
             .placeholder("Typ je bericht…")
@@ -1446,4 +1623,27 @@ fn main() -> iced::Result {
         .decorations(false)
         .window_size((1280.0, 820.0))
         .run()
+}
+
+#[cfg(test)]
+mod recipient_tests {
+    use super::Recipients;
+
+    #[test]
+    fn typed_addresses_become_chips() {
+        let mut to = Recipients {
+            typing: "a@x.nl; b@x.nl".into(),
+            ..Recipients::default()
+        };
+        to.commit().unwrap();
+        assert_eq!(to.chips, ["a@x.nl", "b@x.nl"]);
+        assert!(to.typing.is_empty());
+
+        to.typing = "geen adres".into();
+        assert!(to.commit().is_err());
+        assert_eq!(to.typing, "geen adres", "an invalid address stays to be fixed");
+
+        to.typing = "c@x.nl".into();
+        assert_eq!(to.all().unwrap(), ["a@x.nl", "b@x.nl", "c@x.nl"]);
+    }
 }
