@@ -5,6 +5,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use chrono::{DateTime, Datelike, Local, NaiveDate};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -49,6 +50,30 @@ pub struct MailBody {
     pub to: Vec<String>,
     pub html: bool,
     pub content: String,
+    /// Files to open or save; inline images are left out, the body shows those.
+    pub attachments: Vec<Attachment>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Attachment {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    is_inline: bool,
+}
+
+impl Attachment {
+    /// Like Outlook shows it: "12 kB", "3,4 MB".
+    pub fn size_label(&self) -> String {
+        match self.size {
+            0..1_000 => format!("{} B", self.size),
+            1_000..1_000_000 => format!("{} kB", self.size / 1_000),
+            size => format!("{:.1} MB", size as f64 / 1e6).replace('.', ","),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -349,7 +374,10 @@ impl Outlook {
 
     /// The message body as Outlook stores it: HTML or plain text.
     pub fn body(&mut self, id: &str) -> Result<MailBody> {
-        let url = format!("{API}/messages/{}?$select=Body,ToRecipients", encode(id));
+        let url = format!(
+            "{API}/messages/{}?$select=Body,ToRecipients,HasAttachments",
+            encode(id)
+        );
         let message = self.request("GET", &url, json!({}), None)?;
         let body = &message["Body"];
         let to = message["ToRecipients"]
@@ -362,13 +390,49 @@ impl Outlook {
             })
             .map(str::to_owned)
             .collect();
+        let attachments = if message["HasAttachments"].as_bool() == Some(true) {
+            self.attachments(id)?
+        } else {
+            Vec::new()
+        };
         Ok(MailBody {
+            attachments,
             to,
             html: body["ContentType"]
                 .as_str()
                 .is_some_and(|kind| kind.eq_ignore_ascii_case("html")),
             content: body["Content"].as_str().unwrap_or_default().to_owned(),
         })
+    }
+
+    fn attachments(&mut self, id: &str) -> Result<Vec<Attachment>> {
+        let url = format!(
+            "{API}/messages/{}/attachments?$select=Name,Size,IsInline",
+            encode(id)
+        );
+        let mut attachments = serde_json::from_value::<Page<Attachment>>(self.request(
+            "GET",
+            &url,
+            json!({}),
+            None,
+        )?)?
+        .value;
+        attachments.retain(|attachment| !attachment.is_inline);
+        Ok(attachments)
+    }
+
+    /// The file's bytes; an attached mail or a link to OneDrive has none.
+    pub fn attachment_bytes(&mut self, mail: &str, attachment: &str) -> Result<Vec<u8>> {
+        let url = format!(
+            "{API}/messages/{}/attachments/{}",
+            encode(mail),
+            encode(attachment)
+        );
+        let answer = self.request("GET", &url, json!({}), None)?;
+        let content = answer["ContentBytes"].as_str().ok_or(
+            "dit soort bijlage (een bijgevoegde mail of link) kan RustyMail nog niet openen",
+        )?;
+        Ok(base64::engine::general_purpose::STANDARD.decode(content)?)
     }
 
     /// Sends a new plain-text mail; Outlook keeps a copy in Sent Items.
