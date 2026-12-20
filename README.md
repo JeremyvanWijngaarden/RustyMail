@@ -52,6 +52,16 @@ On first start it offers to install itself to `~/.local/share/rustymail` and add
 
 **Requirements:** Linux x86_64 and a Chromium-based browser (Google Chrome, Chromium, …). To use a browser that isn't on your `PATH`, set `RUSTYMAIL_BROWSER=/path/to/browser`.
 
+### AppImage or Flatpak
+
+The release also has `rustymail-x86_64.AppImage` (`chmod +x` it and run) and `rustymail-x86_64.flatpak`:
+
+```sh
+flatpak install --user rustymail-x86_64.flatpak
+```
+
+Both use the browser installed on your system; the Flatpak starts it outside its sandbox, which is why it asks for `org.freedesktop.Flatpak` access. Neither updates itself: download the next release to update.
+
 ### Build from source
 
 ```sh

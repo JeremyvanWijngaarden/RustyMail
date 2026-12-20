@@ -1,4 +1,4 @@
-# Pushing a tag like v0.2.0 publishes a GitHub release with the Linux binary.
+# Pushing a tag like v0.2.0 publishes a GitHub release with the Linux binary, an AppImage and a Flatpak bundle.
 # Installed copies of RustyMail find it there and offer to update (src/update.rs).
 name: Release
 
@@ -33,11 +33,25 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
+      # Ubuntu 22.04's own flatpak is too old for current runtimes, hence the PPA.
+      - name: Packaging tools
+        run: |
+          sudo add-apt-repository -y ppa:flatpak/stable
+          sudo apt-get install -y flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+
+      - name: AppImage and Flatpak
+        run: APPIMAGETOOL=$PWD/appimagetool packaging/bundle.sh
+
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp target/release/RustyMail rustymail-linux-amd64
-          sha256sum rustymail-linux-amd64 > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" rustymail-linux-amd64 SHA256SUMS \
+          mv dist/* .
+          files="rustymail-linux-amd64 rustymail-x86_64.AppImage rustymail-x86_64.flatpak"
+          sha256sum $files > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" $files SHA256SUMS \
             --title "RustyMail $GITHUB_REF_NAME" --generate-notes

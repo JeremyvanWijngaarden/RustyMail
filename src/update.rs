@@ -38,8 +38,11 @@ pub fn place() -> Place {
     {
         return Place::Installed;
     }
+    // A Flatpak runs from /app and an AppImage sets $APPIMAGE: both are updated by downloading anew.
     let managed = exe.starts_with("/usr")
         || exe.starts_with("/opt")
+        || exe.starts_with("/app")
+        || std::env::var_os("APPIMAGE").is_some()
         || exe.components().any(|part| part.as_os_str() == "target");
     if managed {
         Place::Managed

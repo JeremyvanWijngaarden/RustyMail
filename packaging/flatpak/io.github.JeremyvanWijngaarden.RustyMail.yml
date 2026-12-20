@@ -1,0 +1,31 @@
+# Packs the release binary (built on Ubuntu 22.04, needs only libc) instead of building from source.
+# Not for Flathub: it starts the host's browser through flatpak-spawn (src/browser.rs).
+app-id: io.github.JeremyvanWijngaarden.RustyMail
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+command: rustymail
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=xdg-download
+  - --talk-name=org.freedesktop.Flatpak
+modules:
+  - name: rustymail
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 RustyMail /app/bin/rustymail
+      - install -Dm644 icon.svg /app/share/icons/hicolor/scalable/apps/${FLATPAK_ID}.svg
+      - install -Dm644 rustymail.desktop /app/share/applications/${FLATPAK_ID}.desktop
+      # The window keeps app id "rustymail" (installed copies' menu entries use it); StartupWMClass pairs them.
+      - sed -i "s/^Icon=.*/Icon=${FLATPAK_ID}/" /app/share/applications/${FLATPAK_ID}.desktop
+    sources:
+      - type: file
+        path: ../../target/release/RustyMail
+      - type: file
+        path: ../../assets/icon.svg
+      - type: file
+        path: ../rustymail.desktop
