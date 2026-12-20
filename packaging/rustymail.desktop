@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=RustyMail
+GenericName=Mail
+Comment=Native Outlook mail client
+Exec=rustymail
+Icon=rustymail
+StartupWMClass=rustymail
+Terminal=false
+Categories=Network;Email;
+Keywords=Outlook;Mail;

@@ -107,7 +107,7 @@ fn chromium_major(version: &str) -> Option<u32> {
 /// Headless Chrome announces itself in its user agent and Microsoft then refuses the session,
 /// so it must look like desktop Chrome of the same version (Rusty Teams ADR 0003).
 fn user_agent(browser: &Path) -> Result<String> {
-    let output = Command::new(browser).arg("--version").output()?;
+    let output = host_command(browser, false).arg("--version").output()?;
     let major = chromium_major(&String::from_utf8_lossy(&output.stdout))
         .ok_or("could not read the browser version")?;
     Ok(format!(
@@ -115,9 +115,47 @@ fn user_agent(browser: &Path) -> Result<String> {
     ))
 }
 
+fn in_flatpak() -> bool {
+    Path::new("/.flatpak-info").exists()
+}
+
+/// Inside a Flatpak the browser is the host's, so it runs outside the sandbox: bundling Chromium
+/// would make the package huge. `--watch-bus` ends it when the app dies; `pipe` hands it fds 3 and 4.
+fn host_command(program: &Path, pipe: bool) -> Command {
+    if !in_flatpak() {
+        return Command::new(program);
+    }
+    let mut command = Command::new("flatpak-spawn");
+    command.args(["--host", "--watch-bus"]);
+    if pipe {
+        command.args(["--forward-fd=3", "--forward-fd=4"]);
+    }
+    command.arg(program);
+    command
+}
+
 fn find_browser() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("RUSTYMAIL_BROWSER") {
         return Ok(path.into());
+    }
+    if in_flatpak() {
+        // The sandbox cannot see the host's PATH, so the host's shell looks.
+        let output = Command::new("flatpak-spawn")
+            .args([
+                "--host",
+                "sh",
+                "-c",
+                r#"for b; do command -v "$b" && exit; done; exit 1"#,
+                "sh",
+            ])
+            .args(BROWSERS)
+            .output()?;
+        let found = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        return if output.status.success() && !found.is_empty() {
+            Ok(found.into())
+        } else {
+            Err(t!("error.no_browser").into())
+        };
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     BROWSERS
@@ -156,7 +194,7 @@ pub fn launch(start_url: &str, headless: bool) -> Result<Cdp> {
     let (browser_reads, we_write) = io::pipe()?;
     let (we_read, browser_writes) = io::pipe()?;
     let fds = [browser_reads.as_raw_fd(), browser_writes.as_raw_fd()];
-    let mut command = Command::new(&browser);
+    let mut command = host_command(&browser, true);
     command
         .arg(format!("--user-data-dir={}", profile.display()))
         .args([
