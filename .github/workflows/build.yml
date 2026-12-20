@@ -14,6 +14,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      # Keeps compiled dependencies between runs; only RustyMail itself is rebuilt.
+      - uses: Swatinem/rust-cache@v2
+
       - name: Test
         run: cargo test --locked
 
