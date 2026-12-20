@@ -3,12 +3,14 @@ mod outlook;
 
 use std::sync::{Arc, Mutex};
 
-use iced::widget::{button, column, container, row, rule, scrollable, text};
+use iced::widget::{
+    button, column, container, row, rule, scrollable, text, text_editor, text_input,
+};
 use iced::{Element, Font, Length, Task, font};
 
-use outlook::{Mail, Outlook};
+use outlook::{Folder, Mail, Outlook};
 
-const INBOX_SIZE: usize = 50;
+const FOLDER_SIZE: usize = 50;
 
 /// The Outlook session, shared with the worker threads that call it.
 #[derive(Debug, Clone)]
@@ -23,40 +25,86 @@ impl Session {
     {
         let session = self.0.clone();
         background(move || {
-            let mut outlook = session.lock().map_err(|_| "the Outlook session crashed".to_owned())?;
+            let mut outlook = session
+                .lock()
+                .map_err(|_| "the Outlook session crashed".to_owned())?;
             job(&mut outlook).map_err(|error| error.to_string())
         })
     }
 }
 
-fn background<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> impl Future<Output = T> {
+fn background<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = T> {
     let (sender, receiver) = iced::futures::channel::oneshot::channel();
     std::thread::spawn(move || {
         let _ = sender.send(job());
     });
-    async move { receiver.await.expect("worker thread ended without an answer") }
+    async move {
+        receiver
+            .await
+            .expect("worker thread ended without an answer")
+    }
+}
+
+/// A new mail, or a reply when `reply_to` holds the id of the message answered.
+struct Compose {
+    reply_to: Option<String>,
+    to: String,
+    subject: String,
+    body: text_editor::Content,
+    sending: bool,
 }
 
 #[derive(Default)]
 struct App {
+    compose: Option<Compose>,
     session: Option<Session>,
     status: String,
+    folders: Vec<Folder>,
+    folder: Option<String>,
     mails: Vec<Mail>,
-    open: Option<usize>,
+    open: Option<String>,
     body: String,
 }
 
+impl App {
+    fn open_mail(&self) -> Option<&Mail> {
+        self.mails
+            .iter()
+            .find(|mail| Some(&mail.id) == self.open.as_ref())
+    }
+}
+
+/// Answers carry the folder or message id they belong to: one the user already left is dropped.
 #[derive(Debug, Clone)]
 enum Message {
     Connected(Result<Session, String>),
-    Inbox(Result<Vec<Mail>, String>),
-    Open(usize),
-    Body(usize, Result<String, String>),
+    Folders(Result<Vec<Folder>, String>),
+    SelectFolder(String),
+    Mails(String, Result<Vec<Mail>, String>),
+    Open(String),
+    Body(String, Result<String, String>),
+    MarkedRead {
+        folder: String,
+        mail: String,
+        done: Result<(), String>,
+    },
+    NewMail,
+    Reply,
+    EditTo(String),
+    EditSubject(String),
+    EditBody(text_editor::Action),
+    Send,
+    Sent(Result<(), String>),
+    Discard,
 }
 
 fn boot() -> (App, Task<Message>) {
     let app = App {
-        status: "Browser starten… log in op Outlook als daarom gevraagd wordt.".into(),
+        status:
+            "Verbinden met Outlook… (een browservenster verschijnt alleen als je moet inloggen)"
+                .into(),
         ..App::default()
     };
     let connect = background(|| {
@@ -70,79 +118,293 @@ fn boot() -> (App, Task<Message>) {
 fn update(app: &mut App, message: Message) -> Task<Message> {
     match message {
         Message::Connected(Ok(session)) => {
-            app.status = "Inbox laden…".into();
-            let inbox = session.run(|outlook| outlook.inbox(INBOX_SIZE));
+            app.status = "Mappen laden…".into();
+            let folders = session.run(|outlook| outlook.folders());
             app.session = Some(session);
-            Task::perform(inbox, Message::Inbox)
+            Task::perform(folders, Message::Folders)
         }
-        Message::Connected(Err(error)) | Message::Inbox(Err(error)) => {
+        Message::Connected(Err(error)) | Message::Folders(Err(error)) => {
             app.status = format!("Fout: {error}");
             Task::none()
         }
-        Message::Inbox(Ok(mails)) => {
-            app.status = format!("{} berichten", mails.len());
-            app.mails = mails;
-            Task::none()
+        Message::Folders(Ok(folders)) => {
+            let first = folders.first().map(|folder| folder.id.clone());
+            app.folders = folders;
+            first.map_or_else(Task::none, |id| update(app, Message::SelectFolder(id)))
         }
-        Message::Open(index) => {
-            let (Some(session), Some(mail)) = (&app.session, app.mails.get(index)) else {
+        Message::SelectFolder(id) => {
+            let Some(session) = &app.session else {
                 return Task::none();
             };
-            app.open = Some(index);
-            app.body = "Laden…".into();
-            let id = mail.id.clone();
-            Task::perform(session.run(move |outlook| outlook.body(&id)), move |body| {
-                Message::Body(index, body)
-            })
+            app.status = "Berichten laden…".into();
+            app.folder = Some(id.clone());
+            app.mails.clear();
+            app.open = None;
+            let folder = id.clone();
+            Task::perform(
+                session.run(move |outlook| outlook.messages(&folder, FOLDER_SIZE)),
+                move |mails| Message::Mails(id.clone(), mails),
+            )
         }
-        Message::Body(index, body) => {
-            // A body for a message the user already left is dropped.
-            if app.open == Some(index) {
+        Message::Mails(folder, mails) => {
+            if app.folder.as_ref() == Some(&folder) {
+                match mails {
+                    Ok(mails) => {
+                        app.status = format!("{} berichten", mails.len());
+                        app.mails = mails;
+                    }
+                    Err(error) => app.status = format!("Fout: {error}"),
+                }
+            }
+            Task::none()
+        }
+        Message::Open(id) => {
+            let (Some(session), Some(folder)) = (&app.session, &app.folder) else {
+                return Task::none();
+            };
+            app.open = Some(id.clone());
+            app.body = "Laden…".into();
+            let Some(mail) = app.open_mail() else {
+                return Task::none();
+            };
+            let mail_id = id.clone();
+            let body = Task::perform(
+                session.run(move |outlook| outlook.body(&mail_id)),
+                move |body| Message::Body(id.clone(), body),
+            );
+            if mail.is_read {
+                return body;
+            }
+            let (folder, mail) = (folder.clone(), mail.id.clone());
+            let mail_id = mail.clone();
+            let mark = Task::perform(
+                session.run(move |outlook| outlook.mark_read(&mail_id)),
+                move |done| Message::MarkedRead {
+                    folder: folder.clone(),
+                    mail: mail.clone(),
+                    done,
+                },
+            );
+            Task::batch([body, mark])
+        }
+        Message::Body(id, body) => {
+            if app.open.as_ref() == Some(&id) {
                 app.body = body.unwrap_or_else(|error| format!("Fout: {error}"));
             }
+            Task::none()
+        }
+        Message::MarkedRead {
+            folder,
+            mail,
+            done: Ok(()),
+        } => {
+            if let Some(mail) = app.mails.iter_mut().find(|known| known.id == mail) {
+                mail.is_read = true;
+            }
+            if let Some(folder) = app.folders.iter_mut().find(|known| known.id == folder) {
+                folder.unread_item_count = folder.unread_item_count.saturating_sub(1);
+            }
+            Task::none()
+        }
+        Message::NewMail => {
+            app.compose.get_or_insert_with(|| Compose {
+                reply_to: None,
+                to: String::new(),
+                subject: String::new(),
+                body: text_editor::Content::new(),
+                sending: false,
+            });
+            Task::none()
+        }
+        Message::Reply => {
+            if let Some(mail) = app.open_mail() {
+                app.compose = Some(Compose {
+                    reply_to: Some(mail.id.clone()),
+                    to: mail.sender().to_owned(),
+                    subject: format!("RE: {}", mail.subject()),
+                    body: text_editor::Content::new(),
+                    sending: false,
+                });
+            }
+            Task::none()
+        }
+        Message::EditTo(to) => {
+            if let Some(compose) = &mut app.compose {
+                compose.to = to;
+            }
+            Task::none()
+        }
+        Message::EditSubject(subject) => {
+            if let Some(compose) = &mut app.compose {
+                compose.subject = subject;
+            }
+            Task::none()
+        }
+        Message::EditBody(action) => {
+            if let Some(compose) = &mut app.compose {
+                compose.body.perform(action);
+            }
+            Task::none()
+        }
+        Message::Send => {
+            let (Some(session), Some(compose)) = (&app.session, &mut app.compose) else {
+                return Task::none();
+            };
+            let text = compose.body.text();
+            type Job = Box<dyn FnOnce(&mut Outlook) -> browser::Result<()> + Send>;
+            let job: Job = match compose.reply_to.clone() {
+                Some(id) => Box::new(move |outlook| outlook.reply(&id, &text)),
+                None => {
+                    let to = match outlook::parse_recipients(&compose.to) {
+                        Ok(to) => to,
+                        Err(error) => {
+                            app.status = format!("Niet verzonden: {error}");
+                            return Task::none();
+                        }
+                    };
+                    let subject = compose.subject.clone();
+                    Box::new(move |outlook| outlook.send(&to, &subject, &text))
+                }
+            };
+            let job = session.run(job);
+            compose.sending = true;
+            app.status = "Versturen…".into();
+            Task::perform(job, Message::Sent)
+        }
+        Message::Sent(Ok(())) => {
+            app.compose = None;
+            app.status = "Verzonden".into();
+            Task::none()
+        }
+        Message::Sent(Err(error)) => {
+            // Keep the draft so nothing typed is lost.
+            if let Some(compose) = &mut app.compose {
+                compose.sending = false;
+            }
+            app.status = format!("Niet verzonden: {error}");
+            Task::none()
+        }
+        Message::Discard => {
+            app.compose = None;
+            Task::none()
+        }
+        Message::MarkedRead {
+            done: Err(error), ..
+        } => {
+            app.status = format!("Kon niet als gelezen markeren: {error}");
             Task::none()
         }
     }
 }
 
 fn view(app: &App) -> Element<'_, Message> {
-    let bold = Font { weight: font::Weight::Bold, ..Font::DEFAULT };
-    let list = column(app.mails.iter().enumerate().map(|(index, mail)| {
+    let bold = Font {
+        weight: font::Weight::Bold,
+        ..Font::DEFAULT
+    };
+    let selected = |yes: bool| if yes { button::primary } else { button::text };
+
+    let folders = column(app.folders.iter().map(|folder| {
+        let label = match folder.unread_item_count {
+            0 => text(&folder.display_name),
+            unread => text(format!("{} ({unread})", folder.display_name)).font(bold),
+        };
+        button(label)
+            .width(Length::Fill)
+            .style(selected(app.folder.as_ref() == Some(&folder.id)))
+            .on_press(Message::SelectFolder(folder.id.clone()))
+            .into()
+    }))
+    .spacing(2);
+
+    let mails = column(app.mails.iter().map(|mail| {
         let font = if mail.is_read { Font::DEFAULT } else { bold };
-        let style = if app.open == Some(index) { button::primary } else { button::text };
         button(column![
             text(mail.sender()).font(font),
             text(mail.subject()).size(13),
             text(mail.received()).size(11),
         ])
         .width(Length::Fill)
-        .style(style)
-        .on_press(Message::Open(index))
+        .style(selected(app.open.as_ref() == Some(&mail.id)))
+        .on_press(Message::Open(mail.id.clone()))
         .into()
     }))
     .spacing(2);
 
-    let reading: Element<'_, Message> = match app.open.and_then(|index| app.mails.get(index)) {
-        Some(mail) => column![
-            text(mail.subject()).size(20).font(bold),
+    let reading: Element<'_, Message> = match (&app.compose, app.open_mail()) {
+        (Some(compose), _) => compose_view(compose),
+        (None, Some(mail)) => column![
+            row![
+                text(mail.subject()).size(20).font(bold).width(Length::Fill),
+                button("Beantwoorden").on_press(Message::Reply),
+            ],
             text(format!("{} · {}", mail.sender(), mail.received())).size(12),
             rule::horizontal(1),
             scrollable(text(&app.body)).height(Length::Fill),
         ]
         .spacing(8)
         .into(),
-        None => text("Kies een bericht").into(),
+        (None, None) => text("Kies een bericht").into(),
     };
 
     column![
-        text(&app.status).size(12),
         row![
-            scrollable(list).width(360),
+            button("Nieuw bericht").on_press(Message::NewMail),
+            text(&app.status).size(12),
+        ]
+        .spacing(12)
+        .align_y(iced::Alignment::Center),
+        row![
+            scrollable(folders).width(200),
+            scrollable(mails).width(340),
             container(reading).padding(12).width(Length::Fill),
         ]
+        .spacing(8)
         .height(Length::Fill),
     ]
     .padding(8)
+    .spacing(8)
+    .into()
+}
+
+fn compose_view(compose: &Compose) -> Element<'_, Message> {
+    let editable = !compose.sending;
+    let header: Element<'_, Message> = if compose.reply_to.is_some() {
+        column![
+            text(&compose.subject).size(20),
+            text(format!("Aan: {}", compose.to)).size(12),
+        ]
+        .spacing(4)
+        .into()
+    } else {
+        column![
+            text_input("Aan (meerdere met ; of ,)", &compose.to)
+                .on_input_maybe(editable.then_some(Message::EditTo)),
+            text_input("Onderwerp", &compose.subject)
+                .on_input_maybe(editable.then_some(Message::EditSubject)),
+        ]
+        .spacing(6)
+        .into()
+    };
+    column![
+        header,
+        text_editor(&compose.body)
+            .placeholder("Typ je bericht…")
+            .on_action(Message::EditBody)
+            .height(Length::Fill),
+        row![
+            button(if compose.sending {
+                "Versturen…"
+            } else {
+                "Versturen"
+            })
+            .on_press_maybe(editable.then_some(Message::Send)),
+            button("Weggooien")
+                .style(button::secondary)
+                .on_press_maybe(editable.then_some(Message::Discard)),
+        ]
+        .spacing(8),
+    ]
     .spacing(8)
     .into()
 }

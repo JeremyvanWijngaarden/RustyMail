@@ -7,7 +7,7 @@ use std::io::{self, BufRead, BufReader, PipeWriter, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,10 +25,13 @@ const BROWSERS: [&str; 6] = [
     "microsoft-edge-stable",
 ];
 const CALL_TIMEOUT: Duration = Duration::from_secs(90);
+const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
 /// DevTools protocol over Chrome's `--remote-debugging-pipe`: JSON messages ended by NUL.
+/// Dropping it closes the browser and waits for it, so the profile is free for the next launch.
 #[derive(Debug)]
 pub struct Cdp {
+    child: Child,
     writer: PipeWriter,
     messages: mpsc::Receiver<Value>,
     next_id: u64,
@@ -76,6 +79,41 @@ impl Cdp {
     }
 }
 
+impl Drop for Cdp {
+    fn drop(&mut self) {
+        let _ = self.call(None, "Browser.close", json!({}));
+        let deadline = Instant::now() + CLOSE_WAIT;
+        while self.child.try_wait().is_ok_and(|status| status.is_none())
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Highest Chromium major in `--version` output; forks print their own version first,
+/// e.g. `Helium 0.21.3.1 (Chromium 157.0.8103.78)`.
+fn chromium_major(version: &str) -> Option<u32> {
+    version
+        .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
+        .filter(|word| word.contains('.'))
+        .filter_map(|word| word.split('.').next()?.parse().ok())
+        .max()
+}
+
+/// Headless Chrome announces itself in its user agent and Microsoft then refuses the session,
+/// so it must look like desktop Chrome of the same version (Rusty Teams ADR 0003).
+fn user_agent(browser: &Path) -> Result<String> {
+    let output = Command::new(browser).arg("--version").output()?;
+    let major = chromium_major(&String::from_utf8_lossy(&output.stdout))
+        .ok_or("could not read the browser version")?;
+    Ok(format!(
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+    ))
+}
+
 fn find_browser() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("RUSTYMAIL_BROWSER") {
         return Ok(path.into());
@@ -109,21 +147,35 @@ fn place_pipe(fds: [RawFd; 2]) -> io::Result<()> {
     Ok(())
 }
 
-/// Starts the browser on `start_url`. It quits by itself when the returned `Cdp` (its pipe) is dropped.
-pub fn launch(start_url: &str) -> Result<Cdp> {
+/// Starts the browser on `start_url`, without a window when `headless`.
+pub fn launch(start_url: &str, headless: bool) -> Result<Cdp> {
     let browser = find_browser()?;
     let profile = profile_dir()?;
     std::fs::create_dir_all(&profile)?;
     let (browser_reads, we_write) = io::pipe()?;
     let (we_read, browser_writes) = io::pipe()?;
     let fds = [browser_reads.as_raw_fd(), browser_writes.as_raw_fd()];
-    let mut command = Command::new(browser);
+    let mut command = Command::new(&browser);
     command
         .arg(format!("--user-data-dir={}", profile.display()))
-        .args(["--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check", start_url]);
+        .args([
+            "--remote-debugging-pipe",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ]);
+    if headless {
+        command.args([
+            "--headless=new".to_owned(),
+            format!("--user-agent={}", user_agent(&browser)?),
+            "--window-size=1400,1000".to_owned(),
+        ]);
+    }
+    command.arg(start_url);
     // SAFETY: place_pipe only calls fcntl and dup2, which are async-signal-safe.
     unsafe { command.pre_exec(move || place_pipe(fds)) };
-    command.spawn()?;
+    // Chrome's own log lines (SSL retries of side requests, GPU notes) are not ours to show.
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let child = command.spawn()?;
     drop((browser_reads, browser_writes)); // only the browser holds these, so we see EOF when it exits
 
     let (sender, messages) = mpsc::channel();
@@ -140,5 +192,25 @@ pub fn launch(start_url: &str) -> Result<Cdp> {
             buffer.clear();
         }
     });
-    Ok(Cdp { writer: we_write, messages, next_id: 0 })
+    Ok(Cdp {
+        child,
+        writer: we_write,
+        messages,
+        next_id: 0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_chromium_major() {
+        assert_eq!(chromium_major("Google Chrome 159.0.8154.112\n"), Some(159));
+        assert_eq!(
+            chromium_major("Helium 0.21.3.1 (Chromium 157.0.8103.78)"),
+            Some(157)
+        );
+        assert_eq!(chromium_major("garbage"), None);
+    }
 }

@@ -11,9 +11,18 @@ use serde_json::{Value, json};
 use crate::browser::{self, Cdp, Result};
 
 const START_URL: &str = "https://outlook.cloud.microsoft/mail/";
-const OUTLOOK_HOSTS: [&str; 3] = ["outlook.cloud.microsoft", "outlook.office.com", "outlook.office365.com"];
+const OUTLOOK_HOSTS: [&str; 3] = [
+    "outlook.cloud.microsoft",
+    "outlook.office.com",
+    "outlook.office365.com",
+];
 const API: &str = "https://outlook.office.com/api/v2.0/me";
 const SIGN_IN_WAIT: Duration = Duration::from_secs(600);
+/// How long a hidden browser may take to show the mailbox with the saved session.
+const HIDDEN_WAIT: Duration = Duration::from_secs(45);
+/// A silent sign-in passes the Microsoft login page briefly; staying there this long means the user must sign in.
+const LOGIN_PAGE_WAIT: Duration = Duration::from_secs(8);
+const LOGIN_HOSTS: [&str; 2] = ["login.microsoftonline.com", "login.live.com"];
 const READY_WAIT: Duration = Duration::from_secs(120);
 /// The tab still loads its document; Rusty Teams sees the same and retries.
 const LOADING_DOCUMENT_DENIAL: &str = "Access is denied for this document";
@@ -26,6 +35,20 @@ const HAS_TOKEN: &str = "(() => { for (let i = 0; i < localStorage.length; i++) 
     const e = JSON.parse(localStorage.getItem(localStorage.key(i))); \
     if (e && (e.credentialType === 'AccessToken' || e.credentialType === 'RefreshToken' || (e.id && e.nonce && e.data))) return true; \
     } catch (error) {} } return false; })()";
+
+#[derive(Deserialize)]
+struct Page<T> {
+    value: Vec<T>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Folder {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub unread_item_count: u32,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -54,19 +77,33 @@ struct Address {
 
 impl Mail {
     pub fn subject(&self) -> &str {
-        self.subject.as_deref().filter(|s| !s.is_empty()).unwrap_or("(geen onderwerp)")
+        self.subject
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(geen onderwerp)")
     }
 
     pub fn sender(&self) -> &str {
         self.from
             .as_ref()
-            .and_then(|from| from.email_address.name.as_deref().or(from.email_address.address.as_deref()))
+            .and_then(|from| {
+                from.email_address
+                    .name
+                    .as_deref()
+                    .or(from.email_address.address.as_deref())
+            })
             .unwrap_or("(onbekend)")
     }
 
-    /// shortcut: shows UTC as the API sends it; convert to local time once we add a date crate.
+    /// Received time in the local time zone.
     pub fn received(&self) -> String {
-        self.received_date_time.get(..16).unwrap_or(&self.received_date_time).replace('T', " ") + " UTC"
+        chrono::DateTime::parse_from_rfc3339(&self.received_date_time)
+            .map(|time| {
+                time.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|_| self.received_date_time.clone())
     }
 }
 
@@ -78,14 +115,34 @@ pub struct Outlook {
 }
 
 impl Outlook {
-    /// Starts the browser and waits until the user is signed in to Outlook Web.
+    /// Opens Outlook Web in a hidden browser. Only when the saved session is not enough does a
+    /// window appear for sign-in; after it the browser goes hidden again.
     pub fn connect() -> Result<Self> {
-        let mut cdp = browser::launch(START_URL)?;
-        let target = wait_for_mail_tab(&mut cdp)?;
-        let attached = cdp.call(None, "Target.attachToTarget", json!({"targetId": target, "flatten": true}))?;
-        let session = attached["sessionId"].as_str().ok_or("no DevTools session id")?.to_owned();
+        let outlook = Self::open(true, HIDDEN_WAIT).or_else(|_| {
+            drop(Self::open(false, SIGN_IN_WAIT)?); // closes the window once the session is saved
+            Self::open(true, HIDDEN_WAIT)
+        })?;
+        Ok(outlook)
+    }
+
+    fn open(headless: bool, wait: Duration) -> Result<Self> {
+        let mut cdp = browser::launch(START_URL, headless)?;
+        let target = wait_for_mail_tab(&mut cdp, wait, headless)?;
+        let attached = cdp.call(
+            None,
+            "Target.attachToTarget",
+            json!({"targetId": target, "flatten": true}),
+        )?;
+        let session = attached["sessionId"]
+            .as_str()
+            .ok_or("no DevTools session id")?
+            .to_owned();
         let fetch_script = PAGE_FETCH.replace("__ACQUIRER__", &acquirer_script());
-        let mut outlook = Outlook { cdp, session, fetch_script };
+        let mut outlook = Outlook {
+            cdp,
+            session,
+            fetch_script,
+        };
         outlook.wait_until_ready()?;
         Ok(outlook)
     }
@@ -106,80 +163,203 @@ impl Outlook {
         }
     }
 
-    fn get(&mut self, url: &str, headers: Value) -> Result<Value> {
+    fn request(
+        &mut self,
+        method: &str,
+        url: &str,
+        headers: Value,
+        body: Option<Value>,
+    ) -> Result<Value> {
         // The token may only go to the Outlook API.
         assert!(url.starts_with(API), "not an Outlook API URL: {url}");
-        let request = json!({"url": url, "headers": headers}).to_string();
-        let mut answer = self.cdp.evaluate(&self.session, &self.fetch_script.replace("__REQUEST__", &request))?;
+        let request =
+            json!({"method": method, "url": url, "headers": headers, "body": body}).to_string();
+        let mut answer = self.cdp.evaluate(
+            &self.session,
+            &self.fetch_script.replace("__REQUEST__", &request),
+        )?;
         if let Some(error) = answer["error"].as_str() {
             return Err(error.into());
         }
         match answer["status"].as_u64() {
-            Some(200) => Ok(answer["body"].take()),
+            // sendmail and reply answer 202 without a body
+            Some(200..=299) => Ok(answer["body"].take()),
             status => {
-                let message = answer["body"]["error"]["message"].as_str().unwrap_or("request failed");
+                let message = answer["body"]["error"]["message"]
+                    .as_str()
+                    .unwrap_or("request failed");
                 Err(format!("HTTP {}: {message}", status.unwrap_or(0)).into())
             }
         }
     }
 
-    pub fn inbox(&mut self, count: usize) -> Result<Vec<Mail>> {
-        #[derive(Deserialize)]
-        struct Page {
-            value: Vec<Mail>,
-        }
+    /// Top-level mail folders, the inbox first.
+    /// shortcut: subfolders are not listed; add `childfolders` once someone needs them.
+    pub fn folders(&mut self) -> Result<Vec<Folder>> {
+        const SELECT: &str = "$select=DisplayName,UnreadItemCount";
+        let inbox: Folder = serde_json::from_value(self.request(
+            "GET",
+            &format!("{API}/mailfolders/inbox?{SELECT}"),
+            json!({}),
+            None,
+        )?)?;
+        let url = format!("{API}/mailfolders?$top=100&{SELECT}");
+        let mut folders =
+            serde_json::from_value::<Page<Folder>>(self.request("GET", &url, json!({}), None)?)?
+                .value;
+        folders.retain(|folder| folder.id != inbox.id);
+        folders.insert(0, inbox);
+        Ok(folders)
+    }
+
+    pub fn messages(&mut self, folder_id: &str, count: usize) -> Result<Vec<Mail>> {
         let url = format!(
-            "{API}/mailfolders/inbox/messages?$top={count}&$select=Subject,From,ReceivedDateTime,IsRead&$orderby=ReceivedDateTime%20desc"
+            "{API}/mailfolders/{}/messages?$top={count}&$select=Subject,From,ReceivedDateTime,IsRead&$orderby=ReceivedDateTime%20desc",
+            encode(folder_id)
         );
-        Ok(serde_json::from_value::<Page>(self.get(&url, json!({}))?)?.value)
+        Ok(
+            serde_json::from_value::<Page<Mail>>(self.request("GET", &url, json!({}), None)?)?
+                .value,
+        )
     }
 
     /// The message body as plain text (the API converts HTML for us).
     pub fn body(&mut self, id: &str) -> Result<String> {
         let url = format!("{API}/messages/{}?$select=Body", encode(id));
-        let message = self.get(&url, json!({"Prefer": "outlook.body-content-type=\"text\""}))?;
-        Ok(message["Body"]["Content"].as_str().unwrap_or_default().to_owned())
+        let message = self.request(
+            "GET",
+            &url,
+            json!({"Prefer": "outlook.body-content-type=\"text\""}),
+            None,
+        )?;
+        Ok(message["Body"]["Content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned())
     }
+
+    /// Sends a new plain-text mail; Outlook keeps a copy in Sent Items.
+    pub fn send(&mut self, to: &[String], subject: &str, text: &str) -> Result<()> {
+        let recipients: Vec<Value> = to
+            .iter()
+            .map(|address| json!({"EmailAddress": {"Address": address}}))
+            .collect();
+        let message = json!({
+            "Subject": subject,
+            "Body": {"ContentType": "Text", "Content": text},
+            "ToRecipients": recipients,
+        });
+        let body = json!({"Message": message, "SaveToSentItems": true});
+        self.request("POST", &format!("{API}/sendmail"), json!({}), Some(body))?;
+        Ok(())
+    }
+
+    /// Replies to the sender; Outlook adds the quoted original and keeps the thread.
+    pub fn reply(&mut self, id: &str, text: &str) -> Result<()> {
+        let url = format!("{API}/messages/{}/reply", encode(id));
+        let body = json!({"Comment": text_to_html(text)});
+        self.request("POST", &url, json!({}), Some(body))?;
+        Ok(())
+    }
+
+    pub fn mark_read(&mut self, id: &str) -> Result<()> {
+        let url = format!("{API}/messages/{}", encode(id));
+        self.request("PATCH", &url, json!({}), Some(json!({"IsRead": true})))?;
+        Ok(())
+    }
+}
+
+fn host_and_path(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("https://")?;
+    Some(rest.split_once('/').unwrap_or((rest, "")))
 }
 
 fn is_outlook_mail(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    OUTLOOK_HOSTS.contains(&host) && path.starts_with("mail")
+    host_and_path(url)
+        .is_some_and(|(host, path)| OUTLOOK_HOSTS.contains(&host) && path.starts_with("mail"))
+}
+
+fn is_login_page(url: &str) -> bool {
+    host_and_path(url).is_some_and(|(host, _)| LOGIN_HOSTS.contains(&host))
 }
 
 /// Waits until a tab shows Outlook mail, i.e. the user is signed in, and answers its target id.
-fn wait_for_mail_tab(cdp: &mut Cdp) -> Result<String> {
-    let deadline = Instant::now() + SIGN_IN_WAIT;
+/// With `give_up_on_login` it fails early when the tab stays on the Microsoft login page.
+fn wait_for_mail_tab(cdp: &mut Cdp, wait: Duration, give_up_on_login: bool) -> Result<String> {
+    let deadline = Instant::now() + wait;
+    let mut on_login_since = None;
     while Instant::now() < deadline {
         let targets = cdp.call(None, "Target.getTargets", json!({}))?;
-        let found = targets["targetInfos"].as_array().into_iter().flatten().find(|target| {
-            target["type"] == "page" && target["url"].as_str().is_some_and(is_outlook_mail)
-        });
-        if let Some(target) = found {
-            return Ok(target["targetId"].as_str().unwrap_or_default().to_owned());
+        // (target id, url) of every page tab
+        let pages: Vec<(&str, &str)> = targets["targetInfos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|target| target["type"] == "page")
+            .filter_map(|target| Some((target["targetId"].as_str()?, target["url"].as_str()?)))
+            .collect();
+        if let Some((id, _)) = pages.iter().find(|(_, url)| is_outlook_mail(url)) {
+            return Ok((*id).to_owned());
         }
-        thread::sleep(Duration::from_secs(2));
+        if pages.iter().any(|(_, url)| is_login_page(url)) {
+            let since = *on_login_since.get_or_insert_with(Instant::now);
+            if give_up_on_login && since.elapsed() > LOGIN_PAGE_WAIT {
+                return Err("Outlook asks to sign in".into());
+            }
+        } else {
+            on_login_since = None;
+        }
+        thread::sleep(Duration::from_millis(500));
     }
-    Err("not signed in to Outlook within 10 minutes".into())
+    Err("not signed in to Outlook in time".into())
 }
 
 /// Rusty Teams' token lookup up to its `acquire` function, as a factory: `(factory)(options)` resolves to `acquire`.
 fn acquirer_script() -> String {
     const ACQUIRE_CALL: &str = "const {token, refreshError} = await acquire(resource, scope);";
-    let call_at = FETCH.find(ACQUIRE_CALL).expect("fetch.js contains the acquire call");
+    let call_at = FETCH
+        .find(ACQUIRE_CALL)
+        .expect("fetch.js contains the acquire call");
     format!("{}return acquire;}})", &FETCH[..call_at])
         .replace("__UNSEAL__", UNSEAL)
         .replace("__ASKS_FOR_SIGN_IN__", "() => false") // Teams-specific check, not on Outlook
+}
+
+/// The reply comment is HTML: escape the text and keep its line breaks.
+fn text_to_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\n', "<br>")
+}
+
+/// Splits "a@x.nl; b@y.nl, c@z.nl" into addresses; refuses an empty list or a word without `@`.
+pub fn parse_recipients(input: &str) -> std::result::Result<Vec<String>, String> {
+    let addresses: Vec<String> = input
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|address| !address.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if addresses.is_empty() {
+        return Err("vul minstens één ontvanger in".into());
+    }
+    match addresses
+        .iter()
+        .find(|address| !address.contains('@') || address.contains(' '))
+    {
+        Some(bad) => Err(format!("geen geldig e-mailadres: {bad}")),
+        None => Ok(addresses),
+    }
 }
 
 /// Percent-encodes a message id for a URL path (ids are base64 and may hold `/`, `+` and `=`).
 fn encode(id: &str) -> String {
     id.bytes()
         .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (byte as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (byte as char).to_string()
+            }
             _ => format!("%{byte:02X}"),
         })
         .collect()
@@ -191,9 +371,13 @@ mod tests {
 
     #[test]
     fn recognises_only_outlook_mail_pages() {
-        assert!(is_outlook_mail("https://outlook.cloud.microsoft/mail/inbox"));
+        assert!(is_outlook_mail(
+            "https://outlook.cloud.microsoft/mail/inbox"
+        ));
         assert!(is_outlook_mail("https://outlook.office.com/mail/"));
-        assert!(!is_outlook_mail("https://outlook.cloud.microsoft.evil.example/mail/"));
+        assert!(!is_outlook_mail(
+            "https://outlook.cloud.microsoft.evil.example/mail/"
+        ));
         assert!(!is_outlook_mail("https://login.microsoftonline.com/mail"));
         assert!(!is_outlook_mail("http://outlook.office.com/mail/"));
     }
@@ -203,6 +387,21 @@ mod tests {
         let script = acquirer_script();
         assert!(script.ends_with("return acquire;})"));
         assert!(!script.contains("__UNSEAL__") && !script.contains("__ASKS_FOR_SIGN_IN__"));
+    }
+
+    #[test]
+    fn reply_text_becomes_safe_html() {
+        assert_eq!(text_to_html("a < b & c\nok"), "a &lt; b &amp; c<br>ok");
+    }
+
+    #[test]
+    fn parses_recipients() {
+        assert_eq!(
+            parse_recipients(" a@x.nl; b@y.nl,,c@z.nl "),
+            Ok(vec!["a@x.nl".into(), "b@y.nl".into(), "c@z.nl".into()])
+        );
+        assert!(parse_recipients("  ").is_err());
+        assert!(parse_recipients("a@x.nl, jan").is_err());
     }
 
     #[test]
@@ -217,7 +416,16 @@ mod tests {
             "From": {"EmailAddress": {"Name": null, "Address": "hans@example.com"}}
         }))
         .unwrap();
-        assert_eq!((mail.subject(), mail.sender()), ("(geen onderwerp)", "hans@example.com"));
-        assert_eq!(mail.received(), "2026-12-20 00:00 UTC");
+        assert_eq!(
+            (mail.subject(), mail.sender()),
+            ("(geen onderwerp)", "hans@example.com")
+        );
+        assert_eq!(mail.received().len(), "2026-12-20 01:00".len());
+        assert!(is_login_page(
+            "https://login.microsoftonline.com/common/oauth2"
+        ));
+        assert!(!is_login_page(
+            "https://login.microsoftonline.com.evil.example/"
+        ));
     }
 }
