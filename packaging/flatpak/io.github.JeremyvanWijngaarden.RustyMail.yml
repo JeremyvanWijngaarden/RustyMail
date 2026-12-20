@@ -13,6 +13,7 @@ finish-args:
   - --device=dri
   - --filesystem=xdg-download
   - --talk-name=org.freedesktop.Flatpak
+  - --talk-name=org.freedesktop.Notifications
 modules:
   # pdftoppm renders PDF attachments in the app (src/main.rs render_pdf); only that tool is kept.
   - name: poppler

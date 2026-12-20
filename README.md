@@ -25,7 +25,8 @@ RustyMail uses your normal Outlook Web sign-in, so it works with work and school
 - Meeting details with attendees, a join button for Teams meetings, and accept, maybe or decline
 - Edit your own events: title, time, place or Teams, attendees, description, reminder and status
 - Delete events (attendees of your own meetings get a cancellation)
-- Checks for new mail every minute
+- Checks for new mail every 30 seconds, with a desktop notification for new inbox mail (off in Settings)
+- Scroll down to load older mail; the last known lists show at once on start
 - Light and dark theme, following your system
 - Installs itself into your menu and updates itself from GitHub releases, with no root needed
 
@@ -75,6 +76,7 @@ RustyMail starts a Chromium browser with its own profile and controls it over th
 
 - Your session stays in RustyMail's own browser profile. No tokens are written anywhere else.
 - No debugging port is opened, so other programs on your computer can't connect to the browser.
+- Your folders and the newest 200 messages of each opened folder (sender, subject, preview; no bodies) are kept in `~/.local/share/rustymail/cache`, readable only by you, so the list shows at once on the next start.
 
 This approach comes from [Rusty Teams](https://github.com/danieldaeschle/rusty-teams).
 

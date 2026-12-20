@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use base64::Engine;
 use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveDateTime};
 use rust_i18n::t;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::browser::{self, Cdp, Result};
@@ -79,7 +79,7 @@ impl Attachment {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Folder {
     pub id: String,
@@ -88,12 +88,12 @@ pub struct Folder {
     pub unread_item_count: u32,
     #[serde(default)]
     child_folder_count: u32,
-    /// How deep it is nested; top-level folders are 0.
-    #[serde(skip)]
+    /// How deep it is nested; top-level folders are 0. Outlook never sends it; the cache keeps it.
+    #[serde(default)]
     pub depth: usize,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Mail {
     pub id: String,
@@ -114,7 +114,7 @@ pub struct Mail {
     flag: Option<Flag>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct Flag {
     flag_status: String,
@@ -124,13 +124,13 @@ struct Flag {
 const LIST_FIELDS: &str =
     "Subject,From,ReceivedDateTime,IsRead,BodyPreview,HasAttachments,ParentFolderId,Flag";
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct Sender {
     email_address: Address,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct Address {
     name: Option<String>,
@@ -159,6 +159,11 @@ impl Mail {
     }
 
     /// The first words of the body, as Outlook gives them for the message list.
+    /// When it arrived, as Outlook writes it (UTC, ISO 8601).
+    pub fn received(&self) -> &str {
+        &self.received_date_time
+    }
+
     pub fn preview(&self) -> &str {
         self.body_preview.as_deref().unwrap_or_default()
     }
@@ -686,15 +691,51 @@ impl Outlook {
         Ok(())
     }
 
-    pub fn messages(&mut self, folder_id: &str, count: usize) -> Result<Vec<Mail>> {
+    /// The folder's messages newest first, `skip` of them left out: page by page while scrolling.
+    pub fn messages(&mut self, folder_id: &str, skip: usize, count: usize) -> Result<Vec<Mail>> {
         let url = format!(
-            "{API}/mailfolders/{}/messages?$top={count}&$select={LIST_FIELDS}&$orderby=ReceivedDateTime%20desc",
+            "{API}/mailfolders/{}/messages?$top={count}&$skip={skip}&$select={LIST_FIELDS}&$orderby=ReceivedDateTime%20desc",
             encode(folder_id)
         );
         Ok(
             serde_json::from_value::<Page<Mail>>(self.request("GET", &url, json!({}), None)?)?
                 .value,
         )
+    }
+
+    /// The folder's messages received after `since`, newest first, at most 10; without `since`
+    /// only the newest one, to count from.
+    pub fn received_after(&mut self, folder_id: &str, since: Option<&str>) -> Result<Vec<Mail>> {
+        let (top, filter) = match since {
+            Some(since) => (
+                10,
+                format!("&$filter=ReceivedDateTime%20gt%20{}", encode(since)),
+            ),
+            None => (1, String::new()),
+        };
+        let url = format!(
+            "{API}/mailfolders/{}/messages?$top={top}{filter}&$select={LIST_FIELDS}&$orderby=ReceivedDateTime%20desc",
+            encode(folder_id)
+        );
+        Ok(
+            serde_json::from_value::<Page<Mail>>(self.request("GET", &url, json!({}), None)?)?
+                .value,
+        )
+    }
+
+    /// Which of these messages are still unread. One gone from the mailbox counts as read; any
+    /// other failure keeps it unread, so a network hiccup withdraws no notification.
+    pub fn unread_among(&mut self, ids: &[String]) -> Vec<String> {
+        ids.iter()
+            .filter(|id| {
+                let url = format!("{API}/messages/{}?$select=IsRead", encode(id));
+                match self.request("GET", &url, json!({}), None) {
+                    Ok(answer) => answer["IsRead"].as_bool() == Some(false),
+                    Err(error) => !error.to_string().starts_with("HTTP 404"),
+                }
+            })
+            .cloned()
+            .collect()
     }
 
     /// Searches all folders, the way Outlook's search box does; best matches first.

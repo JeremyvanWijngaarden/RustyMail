@@ -1,7 +1,10 @@
 mod browser;
+mod cache;
 mod calendar;
 mod html;
+mod notify;
 mod outlook;
+mod settings;
 mod style;
 mod update;
 
@@ -14,7 +17,7 @@ use rust_i18n::t;
 
 use iced::widget::{
     button, column, container, image, mouse_area, rich_text, row, rule, scrollable, space, span,
-    stack, text, text_editor, text_input, tooltip,
+    stack, text, text_editor, text_input, toggler, tooltip,
 };
 use iced::window::{self, Direction};
 use iced::{Alignment, Element, Font, Length, Padding, Subscription, Task, font};
@@ -27,12 +30,14 @@ use style::{Colors, MONO, SANS, icon, icons, weight};
 use outlook::{Calendar, Event, EventDetail, Folder, Mail, MailBody, Outlook};
 
 const FOLDER_SIZE: usize = 50;
+/// Pixels from the list's end at which scrolling fetches the next page.
+const LOAD_MORE_WITHIN: f32 = 600.0;
 /// shortcut: longer PDFs show only their first pages; render on scroll if that bites.
 const PDF_PAGES: usize = 50;
 const UPDATE_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 const SEARCH_FIELD: &str = "search";
 /// shortcut: polls; Outlook Web's own push channel would be instant but is undocumented.
-const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The Outlook session, shared with the worker threads that call it.
 #[derive(Debug, Clone)]
@@ -186,6 +191,10 @@ struct App {
     expanded: HashSet<String>,
     folder: Option<String>,
     mails: Vec<Mail>,
+    /// The next page of the folder is being fetched.
+    loading_more: bool,
+    /// The folder has no messages beyond those in `mails`.
+    all_loaded: bool,
     open: Option<String>,
     body: Vec<html::Span>,
     /// The original HTML of the open message, for "Openen in browser".
@@ -196,6 +205,15 @@ struct App {
     pdf: Option<Pdf>,
     /// The rail shows the calendar instead of mail.
     calendar: bool,
+    /// The settings panel is open over the rail.
+    settings: bool,
+    prefs: settings::Settings,
+    /// Arrival time of the newest inbox message already notified about; None until counted.
+    seen: Option<String>,
+    /// Notifications on the desktop: the mails each is about, and its id there.
+    notified: Vec<(Vec<String>, u32)>,
+    /// The window has the keyboard focus: new mail in the inbox on screen needs no notification.
+    focused: bool,
     /// The day the calendar is on; the grid shows it or its week.
     day: chrono::NaiveDate,
     range: calendar::Range,
@@ -306,11 +324,20 @@ enum Message {
     SelectFolder(String),
     ToggleFolder(String),
     Mails(String, Result<Vec<Mail>, String>),
+    /// The list was scrolled; true when its end is close.
+    ListScrolled(bool),
+    /// A further page of a folder, fetched after skipping the given number of messages.
+    MoreMails(String, usize, Result<Vec<Mail>, String>),
     Open(String),
     Body(String, Result<MailBody, String>),
     OpenLink(String),
     Tick,
-    Refreshed(String, Result<(Vec<Folder>, Vec<Mail>), String>),
+    /// Folders, the open folder's first page, the inbox mail received since `seen`, and which
+    /// mails of the notifications on screen are still unread.
+    Refreshed(String, Result<Refresh, String>),
+    Notification(notify::Event),
+    Focused(bool),
+    SetNotifications(bool),
     OpenInBrowser,
     /// Downloads an attachment of the open message, then opens it or saves it in Downloads.
     Attachment {
@@ -345,6 +372,8 @@ enum Message {
     Discard,
     /// The rail: `true` for the calendar, `false` for mail.
     ShowCalendar(bool),
+    ToggleSettings,
+    ClearCache,
     Calendars(Result<Vec<Calendar>, String>),
     /// Puts the calendar on this day, and its week.
     GoTo(chrono::NaiveDate),
@@ -389,9 +418,19 @@ enum Message {
     },
 }
 
+type Refresh = (Vec<Folder>, Vec<Mail>, Vec<Mail>, Vec<String>);
+
 fn boot() -> (App, Task<Message>) {
     let place = update::place();
+    let folders = cache::folders();
+    let folder = folders.first().map(|folder| folder.id.clone());
     let app = App {
+        prefs: settings::load(),
+        seen: cache::seen(),
+        focused: true,
+        mails: folder.as_deref().map(cache::mails).unwrap_or_default(),
+        folders,
+        folder,
         place,
         offer: match place {
             update::Place::Loose => Offer::Install,
@@ -646,9 +685,15 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::Folders(Ok(folders)) => {
-            let first = folders.first().map(|folder| folder.id.clone());
+            cache::save_folders(&folders);
+            // A folder picked from the cache while connecting stays picked, if it still exists.
+            let pick = app
+                .folder
+                .clone()
+                .filter(|id| folders.iter().any(|folder| &folder.id == id))
+                .or_else(|| folders.first().map(|folder| folder.id.clone()));
             app.folders = folders;
-            first.map_or_else(Task::none, |id| update(app, Message::SelectFolder(id)))
+            pick.map_or_else(Task::none, |id| update(app, Message::SelectFolder(id)))
         }
         Message::ToggleFolder(id) => {
             if !app.expanded.remove(&id) {
@@ -657,20 +702,67 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::SelectFolder(id) => {
+            app.folder = Some(id.clone());
+            app.searching = None;
+            app.search.clear();
+            app.mails = cache::mails(&id);
+            app.loading_more = false;
+            app.all_loaded = false;
+            app.open = None;
+            // Before the connection only the cache shows; Folders selects it again once connected.
             let Some(session) = &app.session else {
                 return Task::none();
             };
             app.status = t!("status.loading_messages").into();
-            app.folder = Some(id.clone());
-            app.searching = None;
-            app.search.clear();
-            app.mails.clear();
-            app.open = None;
             let folder = id.clone();
             Task::perform(
-                session.run(move |outlook| outlook.messages(&folder, FOLDER_SIZE)),
+                session.run(move |outlook| outlook.messages(&folder, 0, FOLDER_SIZE)),
                 move |mails| Message::Mails(id.clone(), mails),
             )
+        }
+        Message::ListScrolled(near_end) => {
+            let (true, Some(session), Some(folder), None, false, false) = (
+                near_end,
+                &app.session,
+                &app.folder,
+                &app.searching,
+                app.loading_more,
+                app.all_loaded,
+            ) else {
+                return Task::none();
+            };
+            app.loading_more = true;
+            app.status = t!("status.loading_more").into();
+            let (id, folder, skip) = (folder.clone(), folder.clone(), app.mails.len());
+            Task::perform(
+                session.run(move |outlook| outlook.messages(&id, skip, FOLDER_SIZE)),
+                move |mails| Message::MoreMails(folder.clone(), skip, mails),
+            )
+        }
+        Message::MoreMails(folder, skip, mails) => {
+            // A folder switch since the request makes it stale; SelectFolder already reset the flags.
+            if app.folder.as_ref() != Some(&folder) || !app.loading_more {
+                return Task::none();
+            }
+            app.loading_more = false;
+            match mails {
+                Ok(mails) => {
+                    app.all_loaded = mails.len() < FOLDER_SIZE;
+                    // New mail shifts the offsets, so a page can repeat messages already shown.
+                    let fresh: Vec<_> = mails
+                        .into_iter()
+                        .filter(|mail| !app.mails.iter().any(|known| known.id == mail.id))
+                        .collect();
+                    if fresh.is_empty() && !app.all_loaded && app.mails.len() == skip {
+                        app.all_loaded = true; // nothing new at this offset: stop asking
+                    }
+                    app.mails.extend(fresh);
+                    app.status = format!("{} berichten", app.mails.len());
+                    cache::save_mails(&folder, &app.mails);
+                }
+                Err(error) => app.status = t!("status.error", error = error).into(),
+            }
+            Task::none()
         }
         Message::Tick => {
             let (Some(session), Some(folder), false) = (&app.session, &app.folder, app.refreshing)
@@ -679,25 +771,51 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             };
             app.refreshing = true;
             let (id, folder) = (folder.clone(), folder.clone());
+            let (inbox, seen) = (
+                app.folders.first().map(|inbox| inbox.id.clone()),
+                app.seen.clone(),
+            );
+            let watched: Vec<String> = app
+                .notified
+                .iter()
+                .flat_map(|(mails, _)| mails.clone())
+                .collect();
             Task::perform(
                 session.run(move |outlook| {
-                    Ok((outlook.folders()?, outlook.messages(&id, FOLDER_SIZE)?))
+                    let arrived = match &inbox {
+                        Some(inbox) => outlook.received_after(inbox, seen.as_deref())?,
+                        None => Vec::new(),
+                    };
+                    let unread = outlook.unread_among(&watched);
+                    Ok((
+                        outlook.folders()?,
+                        outlook.messages(&id, 0, FOLDER_SIZE)?,
+                        arrived,
+                        unread,
+                    ))
                 }),
                 move |result| Message::Refreshed(folder.clone(), result),
             )
         }
         Message::Refreshed(folder, result) => {
             app.refreshing = false;
+            let mut notify_task = Task::none();
             match result {
-                Ok((folders, mails)) => {
+                Ok((folders, mails, arrived, unread)) => {
+                    cache::save_folders(&folders);
                     app.folders = folders;
+                    notify_task = Task::batch([
+                        withdraw_read(app, |mail| !unread.iter().any(|id| id == mail)),
+                        notify_new_mail(app, arrived),
+                    ]);
                     // The user may have switched folders or be searching; then only the counts are new.
                     if app.folder.as_ref() == Some(&folder) && app.searching.is_none() {
                         let new = mails
                             .iter()
                             .filter(|mail| !app.mails.iter().any(|known| known.id == mail.id))
                             .count();
-                        app.mails = mails;
+                        app.mails = keep_older_pages(mails, &app.mails);
+                        cache::save_mails(&folder, &app.mails);
                         match new {
                             0 => {}
                             1 => app.status = t!("status.new_mail_one").into(),
@@ -707,14 +825,17 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 }
                 Err(error) => app.status = t!("status.refresh_failed", error = error).into(),
             }
-            Task::none()
+            notify_task
         }
         Message::Mails(folder, mails) => {
             if app.folder.as_ref() == Some(&folder) {
                 match mails {
                     Ok(mails) => {
-                        app.status = format!("{} berichten", mails.len());
-                        app.mails = mails;
+                        app.all_loaded = mails.len() < FOLDER_SIZE;
+                        // The cached pages below the first stay, so scrolling goes on from them.
+                        app.mails = keep_older_pages(mails, &app.mails);
+                        app.status = format!("{} berichten", app.mails.len());
+                        cache::save_mails(&folder, &app.mails);
                     }
                     Err(error) => app.status = t!("status.error", error = error).into(),
                 }
@@ -906,7 +1027,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if let Some(folder) = app.folders.iter_mut().find(|known| known.id == folder) {
                 folder.unread_item_count = folder.unread_item_count.saturating_sub(1);
             }
-            Task::none()
+            withdraw_read(app, |read| read == mail)
         }
         Message::NewMail => {
             app.compose
@@ -1052,6 +1173,51 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             done: Err(error), ..
         } => {
             app.status = t!("status.mark_read_failed", error = error).into();
+            Task::none()
+        }
+        Message::Notification(notify::Event::Shown(mails, id)) => {
+            app.notified.push((mails, id));
+            // As Rusty Teams: at most this many remembered; older ones stay in the history.
+            if app.notified.len() > 200 {
+                app.notified.remove(0);
+            }
+            Task::none()
+        }
+        Message::Notification(notify::Event::Ended(id, clicked)) => {
+            app.notified.retain(|(_, known)| *known != id);
+            let Some(clicked) = clicked else {
+                return Task::none();
+            };
+            let mut tasks = vec![window::latest().and_then(window::gain_focus)];
+            app.calendar = false;
+            if let Some(inbox) = app.folders.first().map(|inbox| inbox.id.clone())
+                && (app.folder.as_ref() != Some(&inbox) || app.searching.is_some())
+            {
+                tasks.push(update(app, Message::SelectFolder(inbox)));
+            }
+            if let notify::Clicked::Mail(id) = clicked {
+                tasks.push(update(app, Message::Open(id)));
+            }
+            Task::batch(tasks)
+        }
+        Message::Focused(focused) => {
+            app.focused = focused;
+            Task::none()
+        }
+        Message::SetNotifications(on) => {
+            app.prefs.notifications = on;
+            settings::save(&app.prefs);
+            Task::none()
+        }
+        Message::ToggleSettings => {
+            app.settings = !app.settings;
+            Task::none()
+        }
+        Message::ClearCache => {
+            app.status = match cache::clear() {
+                Ok(()) => t!("settings.cache_cleared").into(),
+                Err(error) => t!("settings.cache_clear_failed", error = error).into(),
+            };
             Task::none()
         }
         Message::ShowCalendar(calendar) => {
@@ -1477,6 +1643,11 @@ fn view(app: &App) -> Element<'_, Message> {
         offer_view(&app.offer, c),
         row![rail_view(app, c), vline(), panes.height(Length::Fill)].height(Length::Fill),
     ];
+    let content: Element<'_, Message> = if app.settings {
+        stack![content, settings_view(app.prefs, c)].into()
+    } else {
+        content.into()
+    };
     match app
         .draft
         .as_ref()
@@ -1485,6 +1656,57 @@ fn view(app: &App) -> Element<'_, Message> {
         Some(draft) => stack![content, resize_edges(), calendar::dialog(app, draft, c)].into(),
         None => stack![content, resize_edges()].into(),
     }
+}
+
+/// A small panel beside the rail's settings button.
+fn settings_view<'a>(prefs: settings::Settings, c: Colors) -> Element<'a, Message> {
+    let panel = container(
+        column![
+            row![
+                text(t!("settings.title"))
+                    .size(14)
+                    .font(weight(SANS, font::Weight::Bold)),
+                space::horizontal(),
+                icon_button(
+                    icons::CLOSE,
+                    t!("settings.close"),
+                    Some(Message::ToggleSettings),
+                    c
+                ),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                text(t!("settings.notifications")).size(13),
+                space::horizontal(),
+                toggler(prefs.notifications)
+                    .on_toggle(Message::SetNotifications)
+                    .size(22)
+                    .style(style::switch(c)),
+            ]
+            .align_y(Alignment::Center),
+            rule::horizontal(1).style(style::line(c)),
+            text(t!("settings.cache_hint")).size(12).color(c.muted),
+            button(
+                container(
+                    text(t!("settings.clear_cache")).font(weight(SANS, font::Weight::Semibold))
+                )
+                .center_y(Length::Fill),
+            )
+            .height(28)
+            .padding([0, 12])
+            .style(style::outline_button(c))
+            .on_press(Message::ClearCache),
+        ]
+        .spacing(10),
+    )
+    .width(300)
+    .padding(14)
+    .style(style::floating(c, c.panel, 10.0));
+    container(panel)
+        .height(Length::Fill)
+        .align_bottom(Length::Fill)
+        .padding(Padding::ZERO.left(64.0).bottom(10.0))
+        .into()
 }
 
 fn pane_fill<'a>(content: Element<'a, Message>, c: Colors) -> Element<'a, Message> {
@@ -1558,8 +1780,27 @@ fn rail_view(app: &App, c: Colors) -> Element<'_, Message> {
         column![
             item(icons::MAIL, t!("rail.mail"), false, unread),
             item(icons::CALENDAR, t!("rail.calendar"), true, 0),
+            space::vertical(),
+            tooltip(
+                button(
+                    container(icon(
+                        icons::SETTINGS,
+                        20.0,
+                        if app.settings { c.accent } else { c.muted }
+                    ))
+                    .center(Length::Fill)
+                )
+                .width(48)
+                .height(44)
+                .padding(0)
+                .style(style::rail_button(c, app.settings))
+                .on_press(Message::ToggleSettings),
+                text(t!("settings.title")).size(12),
+                tooltip::Position::Right,
+            ),
         ]
         .spacing(4)
+        .height(Length::Fill)
         .width(Length::Fill)
         .align_x(Alignment::Center),
     )
@@ -1939,12 +2180,77 @@ fn list_view(app: &App, c: Colors) -> Element<'_, Message> {
             bottom: 8.0,
             left: 6.0
         }))
+        .on_scroll(|view| {
+            let left =
+                view.content_bounds().height - view.bounds().height - view.absolute_offset().y;
+            Message::ListScrolled(left < LOAD_MORE_WITHIN)
+        })
         .height(Length::Fill),
     ])
     .width(380)
     .height(Length::Fill)
     .style(style::pane(c.panel, c))
     .into()
+}
+
+/// A refresh fetches only the first page; the pages scrolled in below it stay, from the
+/// fresh page's oldest message on. Without that message among them the list is just the page.
+/// shortcut: mail deleted elsewhere below the first page stays listed until the folder is reopened.
+/// Counts inbox mail that `Tick` found arrived since `seen`, and notifies about the unread ones,
+/// unless the inbox is on screen in the focused window. The first count only sets the mark.
+fn notify_new_mail(app: &mut App, arrived: Vec<Mail>) -> Task<Message> {
+    let Some(newest) = arrived.first() else {
+        return Task::none();
+    };
+    let first_count = app.seen.is_none();
+    app.seen = Some(newest.received().to_owned());
+    cache::save_seen(newest.received());
+    let inbox = app.folders.first().map(|inbox| &inbox.id);
+    let watching =
+        app.focused && !app.calendar && app.searching.is_none() && app.folder.as_ref() == inbox;
+    let unread: Vec<Mail> = arrived.into_iter().filter(|mail| !mail.is_read).collect();
+    if first_count || watching || !app.prefs.notifications || unread.is_empty() {
+        return Task::none();
+    }
+    Task::batch(
+        notify::for_new_mail(&unread)
+            .into_iter()
+            .map(|(notification, mails, clicked)| {
+                Task::run(
+                    notify::run(notification, mails, clicked),
+                    Message::Notification,
+                )
+            }),
+    )
+}
+
+/// Withdraws the notifications whose mails all count as `read` now.
+fn withdraw_read(app: &mut App, read: impl Fn(&str) -> bool) -> Task<Message> {
+    let (done, kept) = std::mem::take(&mut app.notified)
+        .into_iter()
+        .partition::<Vec<_>, _>(|(mails, _)| mails.iter().all(|mail| read(mail)));
+    app.notified = kept;
+    Task::batch(
+        done.into_iter()
+            .map(|(_, id)| Task::future(background(move || notify::withdraw(id))).discard()),
+    )
+}
+
+fn keep_older_pages(fresh: Vec<Mail>, known: &[Mail]) -> Vec<Mail> {
+    let Some(last) = fresh.last().filter(|_| fresh.len() == FOLDER_SIZE) else {
+        return fresh; // a short page is the whole folder
+    };
+    let Some(at) = known.iter().position(|mail| mail.id == last.id) else {
+        return fresh;
+    };
+    let older: Vec<Mail> = known[at + 1..]
+        .iter()
+        .filter(|mail| !fresh.iter().any(|new| new.id == mail.id))
+        .cloned()
+        .collect();
+    let mut mails = fresh;
+    mails.extend(older);
+    mails
 }
 
 fn mail_row(mail: &Mail, selected: bool, time: String, c: Colors) -> Element<'_, Message> {
@@ -2783,7 +3089,12 @@ fn subscription(app: &App) -> Subscription<Message> {
         Some(_) => iced::time::every(REFRESH_EVERY).map(|_| Message::Tick),
         None => Subscription::none(),
     };
-    Subscription::batch([theme, keys, updates, refresh])
+    let focus = iced::window::events().filter_map(|(_, event)| match event {
+        window::Event::Focused => Some(Message::Focused(true)),
+        window::Event::Unfocused => Some(Message::Focused(false)),
+        _ => None,
+    });
+    Subscription::batch([theme, keys, updates, refresh, focus])
 }
 
 /// Ctrl+K jumps to search; Esc leaves the search results.
@@ -2963,5 +3274,48 @@ mod i18n_tests {
             let file = entry.unwrap().file_name().into_string().unwrap();
             assert_eq!(keys(&file), english, "{file} differs from en.yml");
         }
+    }
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::*;
+
+    fn mails(ids: impl IntoIterator<Item = usize>) -> Vec<Mail> {
+        ids.into_iter()
+            .map(|id| serde_json::from_value(serde_json::json!({"Id": id.to_string()})).unwrap())
+            .collect()
+    }
+
+    fn ids(mails: &[Mail]) -> Vec<String> {
+        mails.iter().map(|mail| mail.id.clone()).collect()
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_pages_scrolled_in() {
+        // Mail 1000 arrives: the fresh page is 1000, 0..49; the list had 0..120.
+        let fresh = mails(std::iter::once(1000).chain(0..FOLDER_SIZE - 1));
+        let merged = keep_older_pages(fresh, &mails(0..120));
+        assert_eq!(
+            ids(&merged),
+            ids(&mails(std::iter::once(1000).chain(0..120)))
+        );
+    }
+
+    #[test]
+    fn a_short_page_is_the_whole_folder() {
+        assert_eq!(
+            ids(&keep_older_pages(mails(0..10), &mails(0..120))),
+            ids(&mails(0..10))
+        );
+    }
+
+    #[test]
+    fn an_unknown_page_end_replaces_the_list() {
+        let fresh = mails(500..500 + FOLDER_SIZE);
+        assert_eq!(
+            ids(&keep_older_pages(fresh, &mails(0..120))),
+            ids(&mails(500..500 + FOLDER_SIZE))
+        );
     }
 }
