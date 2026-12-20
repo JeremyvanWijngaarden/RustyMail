@@ -23,6 +23,7 @@ RustyMail uses your normal Outlook Web sign-in, so it works with work and school
 - New events and Teams meetings with attendees, from the New event button or by dragging out a time in the grid
 - Drag your own events to move them, drag their top or bottom bar to change the time, and hold Alt to copy
 - Meeting details with attendees, a join button for Teams meetings, and accept, maybe or decline
+- Edit your own events: title, time, place or Teams, attendees, description, reminder and status
 - Delete events (attendees of your own meetings get a cancellation)
 - Checks for new mail every minute
 - Light and dark theme, following your system
@@ -32,7 +33,6 @@ RustyMail uses your normal Outlook Web sign-in, so it works with work and school
 
 Coming next:
 
-- Editing the details of an existing event
 - People (contacts)
 - Tasks
 - Focused and Other inbox tabs

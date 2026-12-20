@@ -207,6 +207,9 @@ pub struct Event {
     /// "SingleInstance", or "Occurrence" and "Exception" for one of a series.
     #[serde(default, rename = "Type")]
     kind: String,
+    /// "Busy", "Tentative", "Free", "Oof" or "WorkingElsewhere".
+    #[serde(default)]
+    pub show_as: String,
     /// Index into the calendars `week` was given; picks the colour.
     #[serde(skip)]
     pub calendar: usize,
@@ -232,6 +235,8 @@ pub struct EventDetail {
     /// (name, response): "Organizer", "Accepted", "TentativelyAccepted", "Declined" or "None".
     pub attendees: Vec<(String, String)>,
     pub join_url: Option<String>,
+    /// The attendees' addresses, the organizer left out, for editing.
+    pub addresses: Vec<String>,
     /// The description, without Teams' join block; empty when nothing else is written.
     pub note: Vec<crate::html::Span>,
 }
@@ -268,6 +273,19 @@ fn utc_time(time: NaiveDateTime, all_day: bool) -> Result<Value> {
 
 fn to_utc(time: NaiveDateTime) -> Option<NaiveDateTime> {
     Some(time.and_local_timezone(Local).earliest()?.naive_utc())
+}
+
+/// Only what changed between two versions of an event, for a PATCH. Something switched off
+/// that Outlook can't take back (a Teams meeting, a series) is left alone.
+pub fn changes(before: &NewEvent, after: &NewEvent) -> Result<Value> {
+    let (before, after) = (event_body(before)?, event_body(after)?);
+    let mut changed = serde_json::Map::new();
+    for (key, value) in after.as_object().into_iter().flatten() {
+        if before.get(key) != Some(value) {
+            changed.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(Value::Object(changed))
 }
 
 /// The REST body for a new event: times in UTC, an all-day event from midnight to midnight.
@@ -324,7 +342,7 @@ struct Location {
 }
 
 const EVENT_FIELDS: &str = "Subject,Start,End,IsAllDay,IsCancelled,Location,\
-IsOrganizer,ResponseRequested,ResponseStatus,IsReminderOn,ReminderMinutesBeforeStart,Type";
+IsOrganizer,ResponseRequested,ResponseStatus,IsReminderOn,ReminderMinutesBeforeStart,Type,ShowAs";
 
 impl Event {
     pub fn subject(&self) -> Cow<'_, str> {
@@ -872,11 +890,15 @@ impl Outlook {
             .iter()
             .map(|name| (name.clone(), "Organizer".to_owned()))
             .collect();
+        let mut addresses = Vec::new();
         for attendee in event["Attendees"].as_array().into_iter().flatten() {
             let Some(who) = name(&attendee["EmailAddress"]) else {
                 continue;
             };
             if Some(&who) != organizer.as_ref() {
+                if let Some(address) = attendee["EmailAddress"]["Address"].as_str() {
+                    addresses.push(address.to_owned());
+                }
                 let response = attendee["Status"]["Response"].as_str().unwrap_or("None");
                 attendees.push((who, response.to_owned()));
             }
@@ -905,6 +927,7 @@ impl Outlook {
         Ok(EventDetail {
             attendees,
             join_url,
+            addresses,
             note,
         })
     }
@@ -921,6 +944,13 @@ impl Outlook {
         let url = format!("{API}/events/{}", encode(id));
         let body = json!({"Start": utc_time(start, false)?, "End": utc_time(end, false)?});
         self.request("PATCH", &url, json!({}), Some(body))?;
+        Ok(())
+    }
+
+    /// Saves the fields in `changes` on an event; Outlook sends attendees an update.
+    pub fn update_event(&mut self, id: &str, changes: Value) -> Result<()> {
+        let url = format!("{API}/events/{}", encode(id));
+        self.request("PATCH", &url, json!({}), Some(changes))?;
         Ok(())
     }
 
@@ -1219,6 +1249,19 @@ mod tests {
         let body = event_body(&event).unwrap();
         assert_eq!(body["OnlineMeetingProvider"], "TeamsForBusiness");
         assert!(body.get("Recurrence").is_none());
+
+        let before = event.clone();
+        assert_eq!(changes(&before, &event).unwrap(), json!({}));
+        let edited = NewEvent {
+            subject: "Design review v2".into(),
+            teams: false,
+            ..event
+        };
+        // The new subject goes; turning Teams off can't, so it is not sent.
+        assert_eq!(
+            changes(&before, &edited).unwrap(),
+            json!({"Subject": "Design review v2"})
+        );
     }
 
     #[test]

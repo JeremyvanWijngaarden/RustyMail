@@ -354,6 +354,8 @@ enum Message {
     /// Shows one day in the day view, from the month.
     OpenDay(chrono::NaiveDate),
     Events(chrono::NaiveDate, Result<Vec<Event>, String>),
+    /// Opens the form on the open event.
+    EditEvent,
     /// Asks to confirm, or deletes the open event once confirmed.
     DeleteEvent,
     CancelDelete,
@@ -1145,6 +1147,24 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::EditEvent => {
+            let (Some(event), Some((id, detail))) = (app.open_event(), &app.event_detail) else {
+                return Task::none();
+            };
+            if *id != event.id {
+                return Task::none();
+            }
+            match calendar::Draft::from_event(event, detail, &app.calendars) {
+                Some(draft) => {
+                    app.draft = Some(draft);
+                    iced::widget::operation::focus(calendar::DRAFT_TITLE)
+                }
+                None => {
+                    app.status = t!("status.cannot_edit").into();
+                    Task::none()
+                }
+            }
+        }
         Message::DeleteEvent => {
             let (Some(session), Some(event)) = (&app.session, app.event.clone()) else {
                 return Task::none();
@@ -1270,25 +1290,50 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if draft.saving {
                 return Task::none();
             }
-            match draft.to_event(&app.calendars) {
-                Ok(event) => {
-                    draft.saving = true;
-                    let invites = !event.attendees.is_empty();
-                    Task::perform(
-                        session.run(move |outlook| outlook.create_event(&event)),
-                        move |done| Message::DraftSaved(done.map(|()| invites)),
-                    )
-                }
+            let event = match draft.to_event(&app.calendars) {
+                Ok(event) => event,
                 Err(error) => {
                     app.status = error;
-                    Task::none()
+                    return Task::none();
                 }
-            }
+            };
+            let Some((id, before)) = &draft.editing else {
+                draft.saving = true;
+                let invites = !event.attendees.is_empty();
+                return Task::perform(
+                    session.run(move |outlook| outlook.create_event(&event)),
+                    move |done| Message::DraftSaved(done.map(|()| invites)),
+                );
+            };
+            let changes = match outlook::changes(before, &event) {
+                Ok(changes)
+                    if changes
+                        .as_object()
+                        .is_some_and(|changes| changes.is_empty()) =>
+                {
+                    app.draft = None;
+                    return Task::none();
+                }
+                Ok(changes) => changes,
+                Err(error) => {
+                    app.status = t!("status.event_failed", error = error).into();
+                    return Task::none();
+                }
+            };
+            draft.saving = true;
+            let id = id.clone();
+            Task::perform(
+                session.run(move |outlook| outlook.update_event(&id, changes)),
+                |done| Message::DraftSaved(done.map(|()| false)),
+            )
         }
         Message::DraftSaved(done) => match done {
             Ok(invites) => {
                 app.draft = None;
-                let task = load_events(app);
+                let mut task = load_events(app);
+                if let Some(id) = app.event.clone() {
+                    task = Task::batch([task, update(app, Message::OpenEvent(id))]);
+                }
                 app.status = if invites {
                     t!("status.invite_sent")
                 } else {
