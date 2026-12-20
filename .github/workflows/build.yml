@@ -1,0 +1,21 @@
+# Every push to master builds and tests; publishing a release stays in release.yml (tags only).
+name: Build
+
+on:
+  push:
+    branches: [master]
+
+jobs:
+  linux:
+    # Same runner as release.yml, so a green build here means the release build works too.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
