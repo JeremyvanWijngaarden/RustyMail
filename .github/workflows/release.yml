@@ -18,6 +18,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      # Keeps compiled dependencies between runs; only RustyMail itself is rebuilt.
+      - uses: Swatinem/rust-cache@v2
+
       # The app compares its own version with the tag; a mismatch would offer the same update forever,
       # so the tag is the source of truth and Cargo.toml follows it.
       - name: Version from tag
