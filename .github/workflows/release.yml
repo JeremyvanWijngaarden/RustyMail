@@ -1,0 +1,40 @@
+# Pushing a tag like v0.2.0 publishes a GitHub release with the Linux binary.
+# Installed copies of RustyMail find it there and offer to update (src/update.rs).
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    # Ubuntu 22.04's glibc (2.35) lets the binary run on distros older than the build machine's.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # The app compares its own version with the tag; a mismatch would offer the same update forever.
+      - name: Tag matches Cargo.toml
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml" >&2
+            exit 1
+          fi
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp target/release/RustyMail rustymail-linux-amd64
+          sha256sum rustymail-linux-amd64 > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" rustymail-linux-amd64 SHA256SUMS \
+            --title "RustyMail $GITHUB_REF_NAME" --generate-notes

@@ -2,6 +2,7 @@ mod browser;
 mod html;
 mod outlook;
 mod style;
+mod update;
 
 use std::sync::{Arc, Mutex};
 
@@ -17,6 +18,7 @@ use style::{Colors, MONO, SANS, icon, icons, weight};
 use outlook::{Folder, Mail, MailBody, Outlook};
 
 const FOLDER_SIZE: usize = 50;
+const UPDATE_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 const SEARCH_FIELD: &str = "search";
 /// shortcut: polls; Outlook Web's own push channel would be instant but is undocumented.
 const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
@@ -143,8 +145,24 @@ impl Compose {
     }
 }
 
+/// The banner under the header about installing or updating RustyMail.
+#[derive(Default)]
+enum Offer {
+    #[default]
+    Nothing,
+    Install,
+    Installing,
+    Update(update::Update),
+    Downloading(String),
+    /// Installed or updated: the new copy runs after a restart.
+    Restart(String),
+}
+
 #[derive(Default)]
 struct App {
+    offer: Offer,
+    /// Decides whether this copy offers to install itself or checks for updates.
+    place: update::Place,
     /// Follows the desktop's light or dark setting.
     dark: bool,
     /// Names on the To line of the open message.
@@ -190,6 +208,15 @@ enum Message {
     WindowMinimize,
     WindowToggleMaximize,
     WindowClose,
+    Install,
+    CheckUpdate,
+    UpdateFound(Result<Option<update::Update>, String>),
+    StartUpdate,
+    /// Installing or updating finished; holds the banner text for the restart.
+    Placed(Result<String, String>),
+    Restart,
+    Restarted(Result<(), String>),
+    DismissOffer,
     SearchInput(String),
     Search,
     SearchResults(String, Result<Vec<Mail>, String>),
@@ -238,7 +265,13 @@ enum Message {
 }
 
 fn boot() -> (App, Task<Message>) {
+    let place = update::place();
     let app = App {
+        place,
+        offer: match place {
+            update::Place::Loose => Offer::Install,
+            _ => Offer::Nothing,
+        },
         status:
             "Verbinden met Outlook… (een browservenster verschijnt alleen als je moet inloggen)"
                 .into(),
@@ -252,7 +285,14 @@ fn boot() -> (App, Task<Message>) {
     let theme = iced::system::theme().map(Message::ThemeMode);
     (
         app,
-        Task::batch([Task::perform(connect, Message::Connected), theme]),
+        Task::batch([
+            Task::perform(connect, Message::Connected),
+            theme,
+            match place {
+                update::Place::Installed => Task::done(Message::CheckUpdate),
+                _ => Task::none(),
+            },
+        ]),
     )
 }
 
@@ -263,6 +303,80 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             let folders = session.run(|outlook| outlook.folders());
             app.session = Some(session);
             Task::perform(folders, Message::Folders)
+        }
+        Message::Install => {
+            app.offer = Offer::Installing;
+            Task::perform(background(update::install), |done| {
+                Message::Placed(
+                    done.map(|()| "RustyMail is geïnstalleerd en staat in je menu.".into()),
+                )
+            })
+        }
+        Message::CheckUpdate => Task::perform(background(update::check), Message::UpdateFound),
+        Message::UpdateFound(found) => {
+            // A failed check stays quiet: no network or no release yet; the next check retries.
+            if let (Ok(Some(found)), Offer::Nothing) = (found, &app.offer) {
+                app.offer = Offer::Update(found);
+            }
+            Task::none()
+        }
+        Message::StartUpdate => {
+            let Offer::Update(found) = std::mem::take(&mut app.offer) else {
+                return Task::none();
+            };
+            app.offer = Offer::Downloading(found.version.clone());
+            Task::perform(
+                background(move || {
+                    update::download(&found)
+                        .map(|()| format!("RustyMail {} staat klaar.", found.version))
+                }),
+                Message::Placed,
+            )
+        }
+        Message::Placed(done) => {
+            match done {
+                Ok(text) => app.offer = Offer::Restart(text),
+                Err(error) => {
+                    app.offer = Offer::Nothing;
+                    app.status = format!("Niet gelukt: {error}");
+                }
+            }
+            Task::none()
+        }
+        Message::Restart => {
+            let session = app.session.take();
+            Task::perform(
+                background(move || {
+                    // The new copy opens the same Chrome profile, so this one's Chrome closes first:
+                    // dropping the last handle to the session closes it.
+                    if let Some(Session(outlook)) = session {
+                        for _ in 0..100 {
+                            if Arc::strong_count(&outlook) == 1 {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                        drop(outlook);
+                    }
+                    let exe = update::installed_exe()?;
+                    std::process::Command::new(exe)
+                        .spawn()
+                        .map(drop)
+                        .map_err(|error| error.to_string())
+                }),
+                Message::Restarted,
+            )
+        }
+        Message::Restarted(done) => match done {
+            Ok(()) => iced::exit(),
+            Err(error) => {
+                app.status = format!("Herstarten mislukt: {error}. Start RustyMail opnieuw.");
+                Task::none()
+            }
+        },
+        Message::DismissOffer => {
+            app.offer = Offer::Nothing;
+            Task::none()
         }
         Message::WindowDrag => window::latest().and_then(window::drag),
         Message::WindowResize(direction) => {
@@ -717,13 +831,18 @@ fn view(app: &App) -> Element<'_, Message> {
 
     let header = container(
         row![
-            container(icon(icons::MAIL, 14.0, c.on_accent))
-                .center(22)
-                .style(style::rounded(c.accent, 6.0)),
+            iced::widget::svg(iced::widget::svg::Handle::from_memory(
+                update::ICON.as_bytes()
+            ))
+            .width(22)
+            .height(22),
             text("RustyMail")
                 .size(14)
                 .font(weight(SANS, font::Weight::Bold)),
-            text("v0.1").size(11).font(MONO).color(c.muted),
+            text(concat!("v", env!("CARGO_PKG_VERSION")))
+                .size(11)
+                .font(MONO)
+                .color(c.muted),
             container(search_box(app, c)).center_x(Length::Fill),
             icon(icons::REFRESH, 14.0, c.muted),
             text(&app.status)
@@ -780,6 +899,7 @@ fn view(app: &App) -> Element<'_, Message> {
     let content = column![
         header,
         line(),
+        offer_view(&app.offer, c),
         row![
             sidebar_view(app, c),
             vline(),
@@ -834,6 +954,63 @@ fn search_box(app: &App, c: Colors) -> Element<'_, Message> {
     })
     .center_y(30)
     .style(style::boxed(c.panel, c, 8.0))
+    .into()
+}
+
+/// The banner about installing or updating; nothing when there is no offer.
+fn offer_view(offer: &Offer, c: Colors) -> Element<'_, Message> {
+    let (message, action): (String, Option<(&str, Option<Message>)>) = match offer {
+        Offer::Nothing => return space().height(0).into(),
+        Offer::Install => (
+            "Installeer RustyMail om het vanuit je menu te starten en automatisch bij te werken."
+                .into(),
+            Some(("Installeren", Some(Message::Install))),
+        ),
+        Offer::Installing => ("Installeren…".into(), None),
+        Offer::Update(found) => (
+            format!(
+                "RustyMail {} is beschikbaar (je hebt {}).",
+                found.version,
+                update::VERSION
+            ),
+            Some(("Bijwerken", Some(Message::StartUpdate))),
+        ),
+        Offer::Downloading(version) => (format!("RustyMail {version} downloaden…"), None),
+        Offer::Restart(text) => (text.clone(), Some(("Herstarten", Some(Message::Restart)))),
+    };
+    let mut banner = row![
+        icon(icons::REFRESH, 15.0, c.accent),
+        text(message),
+        space::horizontal()
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    if let Some((label, on_press)) = action {
+        banner = banner.push(
+            button(
+                container(text(label).font(weight(SANS, font::Weight::Semibold)))
+                    .center_y(Length::Fill),
+            )
+            .height(28)
+            .padding([0, 12])
+            .style(style::accent_button(c))
+            .on_press_maybe(on_press),
+        );
+        banner = banner.push(
+            button(text("Niet nu").color(c.muted))
+                .height(28)
+                .padding([6, 10])
+                .style(style::icon_button(c))
+                .on_press(Message::DismissOffer),
+        );
+    }
+    column![
+        container(banner)
+            .center_y(44)
+            .padding([0, 14])
+            .style(style::pane(c.accent_soft, c)),
+        rule::horizontal(1).style(style::line(c)),
+    ]
     .into()
 }
 
@@ -1587,14 +1764,15 @@ fn compose_view(compose: &Compose, c: Colors) -> Element<'_, Message> {
 fn subscription(app: &App) -> Subscription<Message> {
     let theme = iced::system::theme_changes().map(Message::ThemeMode);
     let keys = iced::keyboard::listen().filter_map(shortcut);
-    match app.session {
-        Some(_) => Subscription::batch([
-            theme,
-            keys,
-            iced::time::every(REFRESH_EVERY).map(|_| Message::Tick),
-        ]),
-        None => Subscription::batch([theme, keys]),
-    }
+    let updates = match app.place {
+        update::Place::Installed => iced::time::every(UPDATE_EVERY).map(|_| Message::CheckUpdate),
+        _ => Subscription::none(),
+    };
+    let refresh = match app.session {
+        Some(_) => iced::time::every(REFRESH_EVERY).map(|_| Message::Tick),
+        None => Subscription::none(),
+    };
+    Subscription::batch([theme, keys, updates, refresh])
 }
 
 /// Ctrl+K jumps to search; Esc leaves the search results.
@@ -1620,6 +1798,13 @@ fn main() -> iced::Result {
             ..iced::Settings::default()
         })
         .theme(|app: &App| style::theme(app.dark))
+        .window(iced::window::Settings {
+            platform_specific: iced::window::settings::PlatformSpecific {
+                application_id: update::APP_ID.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
         .decorations(false)
         .window_size((1280.0, 820.0))
         .run()
@@ -1641,7 +1826,10 @@ mod recipient_tests {
 
         to.typing = "geen adres".into();
         assert!(to.commit().is_err());
-        assert_eq!(to.typing, "geen adres", "an invalid address stays to be fixed");
+        assert_eq!(
+            to.typing, "geen adres",
+            "an invalid address stays to be fixed"
+        );
 
         to.typing = "c@x.nl".into();
         assert_eq!(to.all().unwrap(), ["a@x.nl", "b@x.nl", "c@x.nl"]);
