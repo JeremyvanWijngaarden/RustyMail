@@ -481,11 +481,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                         }
                         drop(outlook);
                     }
-                    let exe = update::installed_exe()?;
-                    std::process::Command::new(exe)
-                        .spawn()
-                        .map(drop)
-                        .map_err(|error| error.to_string())
+                    update::restart()
                 }),
                 Message::Restarted,
             )

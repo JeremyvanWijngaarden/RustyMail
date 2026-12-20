@@ -60,7 +60,7 @@ The release also has `rustymail-x86_64.AppImage` (`chmod +x` it and run) and `ru
 flatpak install --user rustymail-x86_64.flatpak
 ```
 
-Both use the browser installed on your system; the Flatpak starts it outside its sandbox, which is why it asks for `org.freedesktop.Flatpak` access. Neither updates itself: download the next release to update.
+Both use the browser installed on your system; the Flatpak starts it outside its sandbox, which is why it asks for `org.freedesktop.Flatpak` access. Both update themselves from new releases: the AppImage replaces its own file, the Flatpak has your system's `flatpak` reinstall it from the new bundle.
 
 ### Build from source
 

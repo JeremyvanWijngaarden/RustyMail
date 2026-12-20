@@ -1,5 +1,6 @@
 //! Installs RustyMail for the user and updates it from GitHub releases, the way Rusty Teams
 //! does (its ADR 0014): the copy in `~/.local/share/rustymail` replaces itself, no root needed.
+//! An AppImage overwrites its own file; a Flatpak has the host's flatpak install the new bundle.
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -9,8 +10,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 const REPO: &str = "JeremyvanWijngaarden/RustyMail";
-/// The release asset `.github/workflows/release.yml` uploads.
+/// The release assets `.github/workflows/release.yml` uploads.
 const ASSET: &str = "rustymail-linux-amd64";
+const APPIMAGE_ASSET: &str = "rustymail-x86_64.AppImage";
+const FLATPAK_ASSET: &str = "rustymail-x86_64.flatpak";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The window's app id; the desktop entry names it so docks pair the window with the entry.
 pub const APP_ID: &str = "rustymail";
@@ -20,7 +23,7 @@ type Result<T> = std::result::Result<T, String>;
 /// Where the running copy lives, which decides whether it installs or updates itself.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum Place {
-    /// The copy in our data folder: it updates itself.
+    /// The copy in our data folder, an AppImage or a Flatpak: it updates itself.
     Installed,
     /// A cargo build or a package: it leaves installing and updating to its owner.
     #[default]
@@ -29,7 +32,27 @@ pub enum Place {
     Loose,
 }
 
+/// How the running copy was shipped, which decides how it replaces itself.
+enum Kind {
+    Binary,
+    AppImage(PathBuf),
+    Flatpak,
+}
+
+fn kind() -> Kind {
+    if crate::browser::in_flatpak() {
+        Kind::Flatpak
+    } else if let Some(path) = std::env::var_os("APPIMAGE") {
+        Kind::AppImage(path.into())
+    } else {
+        Kind::Binary
+    }
+}
+
 pub fn place() -> Place {
+    if !matches!(kind(), Kind::Binary) {
+        return Place::Installed;
+    }
     let Ok(exe) = std::env::current_exe() else {
         return Place::Managed;
     };
@@ -38,11 +61,8 @@ pub fn place() -> Place {
     {
         return Place::Installed;
     }
-    // A Flatpak runs from /app and an AppImage sets $APPIMAGE: both are updated by downloading anew.
     let managed = exe.starts_with("/usr")
         || exe.starts_with("/opt")
-        || exe.starts_with("/app")
-        || std::env::var_os("APPIMAGE").is_some()
         || exe.components().any(|part| part.as_os_str() == "target");
     if managed {
         Place::Managed
@@ -66,7 +86,7 @@ pub fn installed_exe() -> Result<PathBuf> {
 pub fn install() -> Result<()> {
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     let bytes = fs::read(current).map_err(|e| e.to_string())?;
-    replace_installed(&bytes)?;
+    replace(&installed_exe()?, &bytes)?;
     let data = data_dir()?;
     let exe = installed_exe()?;
     write(
@@ -106,9 +126,8 @@ fn refresh_desktop_caches(data: &Path) {
     );
 }
 
-/// Writes next to the binary, then renames over it: a running copy keeps its old file.
-fn replace_installed(bytes: &[u8]) -> Result<()> {
-    let exe = installed_exe()?;
+/// Writes next to the program, then renames over it: a running copy keeps its old file.
+fn replace(exe: &Path, bytes: &[u8]) -> Result<()> {
     let staged = exe.with_extension("new");
     fs::create_dir_all(exe.parent().ok_or("no install folder")?).map_err(|e| e.to_string())?;
     fs::OpenOptions::new()
@@ -119,7 +138,60 @@ fn replace_installed(bytes: &[u8]) -> Result<()> {
         .open(&staged)
         .and_then(|mut file| file.write_all(bytes))
         .map_err(|e| e.to_string())?;
-    fs::rename(&staged, &exe).map_err(|e| e.to_string())
+    fs::rename(&staged, exe).map_err(|e| e.to_string())
+}
+
+/// The sandbox cannot change /app, so the host's flatpak reinstalls the app from the bundle, in
+/// the installation the running copy came from. The running copy keeps its files until it exits.
+fn install_flatpak(bytes: &[u8]) -> Result<()> {
+    // The app's cache folder has the same path inside the sandbox and on the host.
+    let cache = std::env::var_os("XDG_CACHE_HOME").ok_or("XDG_CACHE_HOME is not set")?;
+    let bundle = Path::new(&cache).join("update.flatpak");
+    write(&bundle, bytes)?;
+    let info = fs::read_to_string("/.flatpak-info").map_err(|e| e.to_string())?;
+    // shortcut: assumes the default per-user folder; a custom FLATPAK_USER_DIR is treated as system.
+    let user = info
+        .lines()
+        .any(|line| line.starts_with("app-path=") && line.contains("/.local/share/flatpak/"));
+    let output = std::process::Command::new("flatpak-spawn")
+        .args([
+            "--host",
+            "flatpak",
+            "install",
+            "--reinstall",
+            "-y",
+            "--noninteractive",
+        ])
+        .arg(if user { "--user" } else { "--system" })
+        .arg(&bundle)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| e.to_string());
+    let _ = fs::remove_file(&bundle);
+    let output = output?;
+    if !output.status.success() {
+        return Err(format!(
+            "flatpak install: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Starts the updated copy; the caller exits after.
+pub fn restart() -> Result<()> {
+    let mut command = match kind() {
+        Kind::Binary => std::process::Command::new(installed_exe()?),
+        Kind::AppImage(path) => std::process::Command::new(path),
+        // Started by the host, so it outlives this instance and runs the new deployment.
+        Kind::Flatpak => {
+            let id = std::env::var("FLATPAK_ID").map_err(|_| "FLATPAK_ID is not set")?;
+            let mut command = std::process::Command::new("flatpak-spawn");
+            command.args(["--host", "flatpak", "run", &id]);
+            command
+        }
+    };
+    command.spawn().map(drop).map_err(|e| e.to_string())
 }
 
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -183,10 +255,15 @@ pub fn check() -> Result<Option<Update>> {
     if !newer(&version, VERSION) {
         return Ok(None);
     }
+    let name = match kind() {
+        Kind::Binary => ASSET,
+        Kind::AppImage(_) => APPIMAGE_ASSET,
+        Kind::Flatpak => FLATPAK_ASSET,
+    };
     let asset = release
         .assets
         .into_iter()
-        .find(|asset| asset.name == ASSET)
+        .find(|asset| asset.name == name)
         .ok_or("the release has no Linux binary yet")?;
     Ok(Some(Update { version, asset }))
 }
@@ -203,16 +280,24 @@ pub fn download(update: &Update) -> Result<()> {
         .limit(asset.size + 1)
         .read_to_vec()
         .map_err(|e| e.to_string())?;
-    verify(&bytes, asset.size, asset.digest.as_deref())?;
-    replace_installed(&bytes)
+    let kind = kind();
+    // A Flatpak bundle is no program itself; the others must be ELF.
+    let program = !matches!(kind, Kind::Flatpak);
+    verify(&bytes, asset.size, asset.digest.as_deref(), program)?;
+    match kind {
+        Kind::Binary => replace(&installed_exe()?, &bytes),
+        Kind::AppImage(path) => replace(&path, &bytes),
+        Kind::Flatpak => install_flatpak(&bytes),
+    }
 }
 
-/// The download must be the file GitHub announced: same size, a Linux binary, same SHA-256.
-fn verify(bytes: &[u8], size: u64, digest: Option<&str>) -> Result<()> {
+/// The download must be the file GitHub announced: same size, a Linux binary when `program`,
+/// same SHA-256.
+fn verify(bytes: &[u8], size: u64, digest: Option<&str>, program: bool) -> Result<()> {
     let expected = digest
         .and_then(|digest| digest.strip_prefix("sha256:"))
         .ok_or("GitHub gave no checksum for the download")?;
-    if bytes.len() as u64 != size || !bytes.starts_with(b"\x7fELF") {
+    if bytes.len() as u64 != size || (program && !bytes.starts_with(b"\x7fELF")) {
         return Err("the download is incomplete or not a Linux program".into());
     }
     let actual: String = Sha256::digest(bytes)
@@ -261,12 +346,31 @@ mod tests {
             .map(|byte| format!("{byte:02x}"))
             .collect();
         let good = format!("sha256:{digest}");
-        assert!(verify(bytes, 9, Some(&good)).is_ok());
-        assert!(verify(bytes, 9, None).is_err(), "no checksum, no update");
-        assert!(verify(bytes, 10, Some(&good)).is_err(), "wrong size");
-        assert!(verify(b"#!/bin/sh", 9, Some(&good)).is_err(), "not ELF");
+        assert!(verify(bytes, 9, Some(&good), true).is_ok());
+        assert!(
+            verify(bytes, 9, None, true).is_err(),
+            "no checksum, no update"
+        );
+        assert!(verify(bytes, 10, Some(&good), true).is_err(), "wrong size");
+        assert!(
+            verify(b"#!/bin/sh", 9, Some(&good), true).is_err(),
+            "not ELF"
+        );
         let bad = format!("sha256:{}", "0".repeat(64));
-        assert!(verify(bytes, 9, Some(&bad)).is_err(), "wrong checksum");
+        assert!(
+            verify(bytes, 9, Some(&bad), true).is_err(),
+            "wrong checksum"
+        );
+        let script = b"not a program";
+        let digest: String = Sha256::digest(script)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let good = format!("sha256:{digest}");
+        assert!(
+            verify(script, 13, Some(&good), false).is_ok(),
+            "a bundle need not be ELF"
+        );
     }
 
     #[test]

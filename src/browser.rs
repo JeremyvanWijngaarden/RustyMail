@@ -115,7 +115,7 @@ fn user_agent(browser: &Path) -> Result<String> {
     ))
 }
 
-fn in_flatpak() -> bool {
+pub fn in_flatpak() -> bool {
     Path::new("/.flatpak-info").exists()
 }
 
