@@ -10,8 +10,8 @@ rm -rf "$work" && mkdir -p "$work" dist
 app="$work/AppDir"
 install -Dm755 target/release/RustyMail "$app/usr/bin/rustymail"
 install -Dm644 packaging/rustymail.desktop "$app/rustymail.desktop"
-install -Dm644 assets/icon.svg "$app/rustymail.svg"
 ln -s usr/bin/rustymail "$app/AppRun"
+install -Dm644 assets/icon.png "$app/rustymail.png" # appimagetool makes .DirIcon only from a PNG
 # Extract-and-run: CI runners have no FUSE.
 APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 ${APPIMAGETOOL:-appimagetool} "$app" dist/rustymail-x86_64.AppImage
 
