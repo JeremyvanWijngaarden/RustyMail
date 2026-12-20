@@ -4,6 +4,7 @@ mod outlook;
 mod style;
 mod update;
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use iced::widget::{
@@ -177,6 +178,8 @@ struct App {
     session: Option<Session>,
     status: String,
     folders: Vec<Folder>,
+    /// Folders whose subfolders are shown; all start collapsed.
+    expanded: HashSet<String>,
     folder: Option<String>,
     mails: Vec<Mail>,
     open: Option<String>,
@@ -239,6 +242,7 @@ enum Message {
     },
     Folders(Result<Vec<Folder>, String>),
     SelectFolder(String),
+    ToggleFolder(String),
     Mails(String, Result<Vec<Mail>, String>),
     Open(String),
     Body(String, Result<MailBody, String>),
@@ -522,6 +526,12 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             let first = folders.first().map(|folder| folder.id.clone());
             app.folders = folders;
             first.map_or_else(Task::none, |id| update(app, Message::SelectFolder(id)))
+        }
+        Message::ToggleFolder(id) => {
+            if !app.expanded.remove(&id) {
+                app.expanded.insert(id);
+            }
+            Task::none()
         }
         Message::SelectFolder(id) => {
             let Some(session) = &app.session else {
@@ -1063,46 +1073,69 @@ fn sidebar_view(app: &App, c: Colors) -> Element<'_, Message> {
     .style(style::accent_button(c))
     .on_press(Message::NewMail);
 
-    let folders = column(app.folders.iter().enumerate().map(|(index, folder)| {
-        let selected = app.folder.as_ref() == Some(&folder.id);
-        let unread = folder.unread_item_count;
-        let name_font = if selected || unread > 0 {
-            weight(SANS, font::Weight::Semibold)
-        } else {
-            SANS
-        };
-        let count: Element<'_, Message> = match unread {
-            0 => space::horizontal().width(0).into(),
-            unread => text(unread.to_string())
-                .size(11)
-                .font(weight(MONO, font::Weight::Semibold))
-                .color(c.accent)
-                .into(),
-        };
-        button(
-            row![
-                icon(
-                    folder_icon(index, &folder.display_name),
-                    16.0,
-                    if selected { c.accent } else { c.muted }
-                ),
-                text(&folder.display_name)
-                    .font(name_font)
-                    .wrapping(text::Wrapping::None),
-                space::horizontal(),
-                count,
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .height(Length::Fill),
-        )
-        .height(32)
-        .width(Length::Fill)
-        .padding([0, 10])
-        .style(style::row_button(c, selected, 7.0))
-        .on_press(Message::SelectFolder(folder.id.clone()))
-        .into()
-    }))
+    let folders = column(
+        visible_folders(&app.folders, &app.expanded).map(|(index, folder)| {
+            let chevron: Element<'_, Message> = if has_children(&app.folders, index) {
+                let open = app.expanded.contains(&folder.id);
+                button(icon(
+                    if open {
+                        icons::CHEVRON_DOWN
+                    } else {
+                        icons::CHEVRON_RIGHT
+                    },
+                    12.0,
+                    c.muted,
+                ))
+                .padding(2)
+                .style(style::icon_button(c))
+                .on_press(Message::ToggleFolder(folder.id.clone()))
+                .into()
+            } else {
+                space::horizontal().width(16).into()
+            };
+            let selected = app.folder.as_ref() == Some(&folder.id);
+            let unread = folder.unread_item_count;
+            let name_font = if selected || unread > 0 {
+                weight(SANS, font::Weight::Semibold)
+            } else {
+                SANS
+            };
+            let count: Element<'_, Message> = match unread {
+                0 => space::horizontal().width(0).into(),
+                unread => text(unread.to_string())
+                    .size(11)
+                    .font(weight(MONO, font::Weight::Semibold))
+                    .color(c.accent)
+                    .into(),
+            };
+            let folder_button = button(
+                row![
+                    icon(
+                        folder_icon(index, folder),
+                        16.0,
+                        if selected { c.accent } else { c.muted }
+                    ),
+                    text(&folder.display_name)
+                        .font(name_font)
+                        .wrapping(text::Wrapping::None),
+                    space::horizontal(),
+                    count,
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .height(Length::Fill),
+            )
+            .height(32)
+            .width(Length::Fill)
+            .padding([0, 10])
+            .style(style::row_button(c, selected, 7.0))
+            .on_press(Message::SelectFolder(folder.id.clone()));
+            row![chevron, folder_button]
+                .align_y(Alignment::Center)
+                .padding(Padding::ZERO.left(14.0 * folder.depth as f32))
+                .into()
+        }),
+    )
     .spacing(1);
 
     container(
@@ -1125,12 +1158,37 @@ fn sidebar_view(app: &App, c: Colors) -> Element<'_, Message> {
     .into()
 }
 
+fn has_children(folders: &[Folder], index: usize) -> bool {
+    folders
+        .get(index + 1)
+        .is_some_and(|next| next.depth > folders[index].depth)
+}
+
+/// Folders come parent first (see `Outlook::folders`): skip everything deeper than a collapsed one.
+fn visible_folders<'a>(
+    folders: &'a [Folder],
+    expanded: &'a HashSet<String>,
+) -> impl Iterator<Item = (usize, &'a Folder)> {
+    let mut hidden_below: Option<usize> = None;
+    folders.iter().enumerate().filter(move |(index, folder)| {
+        if hidden_below.is_some_and(|depth| folder.depth > depth) {
+            return false;
+        }
+        hidden_below = (has_children(folders, *index) && !expanded.contains(&folder.id))
+            .then_some(folder.depth);
+        true
+    })
+}
+
 /// The inbox comes first (see `Outlook::folders`); the others go by their usual names.
-fn folder_icon(index: usize, name: &str) -> &'static str {
-    let name = name.to_lowercase();
+/// Subfolders are the user's own, so a name like "Archief 2024" keeps the plain icon.
+fn folder_icon(index: usize, folder: &Folder) -> &'static str {
+    let name = folder.display_name.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
     if index == 0 {
         icons::INBOX
+    } else if folder.depth > 0 {
+        icons::FOLDER
     } else if has(&["verzonden", "sent"]) {
         icons::SENT
     } else if has(&["concept", "draft"]) {
@@ -1833,5 +1891,44 @@ mod recipient_tests {
 
         to.typing = "c@x.nl".into();
         assert_eq!(to.all().unwrap(), ["a@x.nl", "b@x.nl", "c@x.nl"]);
+    }
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::{Folder, visible_folders};
+
+    #[test]
+    fn collapsed_folders_hide_their_subfolders() {
+        // inbox > [project > [2024], klant], archief
+        let folders: Vec<Folder> = [
+            ("inbox", 0),
+            ("project", 1),
+            ("2024", 2),
+            ("klant", 1),
+            ("archief", 0),
+        ]
+        .into_iter()
+        .map(|(id, depth)| {
+            let mut folder: Folder =
+                serde_json::from_value(serde_json::json!({"Id": id, "DisplayName": id})).unwrap();
+            folder.depth = depth;
+            folder
+        })
+        .collect();
+        let shown = |open: &[&str]| -> Vec<String> {
+            let expanded = open.iter().map(|id| id.to_string()).collect();
+            visible_folders(&folders, &expanded)
+                .map(|(_, folder)| folder.id.clone())
+                .collect()
+        };
+        assert_eq!(shown(&[]), ["inbox", "archief"]);
+        assert_eq!(shown(&["inbox"]), ["inbox", "project", "klant", "archief"]);
+        assert_eq!(
+            shown(&["inbox", "project"]),
+            ["inbox", "project", "2024", "klant", "archief"]
+        );
+        // An open folder inside a collapsed one stays hidden.
+        assert_eq!(shown(&["project"]), ["inbox", "archief"]);
     }
 }
