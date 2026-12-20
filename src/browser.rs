@@ -12,6 +12,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rust_i18n::t;
 use serde_json::{Value, json};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -123,7 +124,7 @@ fn find_browser() -> Result<PathBuf> {
         .iter()
         .flat_map(|name| std::env::split_paths(&path).map(move |dir| dir.join(name)))
         .find(|candidate| candidate.is_file())
-        .ok_or_else(|| "no Chromium browser found; set RUSTYMAIL_BROWSER".into())
+        .ok_or_else(|| t!("error.no_browser").into())
 }
 
 fn profile_dir() -> Result<PathBuf> {

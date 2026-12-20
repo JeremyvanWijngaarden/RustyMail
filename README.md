@@ -52,7 +52,13 @@ This approach comes from [Rusty Teams](https://github.com/danieldaeschle/rusty-t
 
 ## Status
 
-Early, but in daily use. The interface is currently in Dutch.
+Early, but in daily use.
+
+## Languages
+
+RustyMail speaks English and Dutch, and follows your system language (`LANG`). Anything else falls back to English.
+
+To add a language, copy `locales/en.yml` to `locales/<code>.yml` (for example `de.yml`), translate the values, and open a pull request. A test checks that every file has the same keys.
 
 ## Disclaimer
 
