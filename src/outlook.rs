@@ -236,6 +236,77 @@ pub struct EventDetail {
     pub note: Vec<crate::html::Span>,
 }
 
+/// An event to create, in local time, as the new-event form fills it in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewEvent {
+    /// Id of the calendar it goes in.
+    pub calendar: String,
+    pub subject: String,
+    pub start: NaiveDateTime,
+    pub end: NaiveDateTime,
+    pub all_day: bool,
+    pub teams: bool,
+    pub location: String,
+    pub attendees: Vec<String>,
+    pub description: String,
+    /// Outlook's pattern type: "Daily", "Weekly" or "AbsoluteMonthly".
+    pub repeat: Option<&'static str>,
+    pub reminder: Option<u32>,
+    /// "Busy", "Tentative" or "Free".
+    pub show_as: &'static str,
+}
+
+/// The REST body for a new event: times in UTC, an all-day event from midnight to midnight.
+fn event_body(event: &NewEvent) -> Result<Value> {
+    const FORMAT: &str = "%Y-%m-%dT%H:%M:%S";
+    let when = |time: NaiveDateTime| -> Result<Value> {
+        let utc = if event.all_day {
+            time
+        } else {
+            time.and_local_timezone(Local)
+                .earliest()
+                .ok_or("that time does not exist here")?
+                .naive_utc()
+        };
+        Ok(json!({"DateTime": utc.format(FORMAT).to_string(), "TimeZone": "UTC"}))
+    };
+    let attendees: Vec<Value> = event
+        .attendees
+        .iter()
+        .map(|address| json!({"EmailAddress": {"Address": address}, "Type": "Required"}))
+        .collect();
+    let mut body = json!({
+        "Subject": event.subject,
+        "Body": {"ContentType": "Text", "Content": event.description},
+        "Start": when(event.start)?,
+        "End": when(event.end)?,
+        "IsAllDay": event.all_day,
+        "Location": {"DisplayName": event.location},
+        "Attendees": attendees,
+        "IsReminderOn": event.reminder.is_some(),
+        "ReminderMinutesBeforeStart": event.reminder.unwrap_or(0),
+        "ShowAs": event.show_as,
+    });
+    if event.teams {
+        body["IsOnlineMeeting"] = json!(true);
+        body["OnlineMeetingProvider"] = json!("TeamsForBusiness");
+    }
+    if let Some(kind) = event.repeat {
+        let day = event.start.date();
+        let mut pattern = json!({"Type": kind, "Interval": 1});
+        match kind {
+            "Weekly" => pattern["DaysOfWeek"] = json!([day.format("%A").to_string()]),
+            "AbsoluteMonthly" => pattern["DayOfMonth"] = json!(day.day()),
+            _ => {}
+        }
+        body["Recurrence"] = json!({
+            "Pattern": pattern,
+            "Range": {"Type": "NoEnd", "StartDate": day.format("%Y-%m-%d").to_string()},
+        });
+    }
+    Ok(body)
+}
+
 /// A start or end; `week` asks Outlook for these in UTC.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -733,8 +804,13 @@ impl Outlook {
         )
     }
 
-    /// The week from Monday `monday` on in every calendar, repeating events expanded, earliest first.
-    pub fn week(&mut self, calendars: &[Calendar], monday: NaiveDate) -> Result<Vec<Event>> {
+    /// `days` days from `first` on in every calendar, repeating events expanded, earliest first.
+    pub fn events(
+        &mut self,
+        calendars: &[Calendar],
+        first: NaiveDate,
+        days: u64,
+    ) -> Result<Vec<Event>> {
         let utc = |day: NaiveDate| -> Result<String> {
             let midnight = day
                 .and_hms_opt(0, 0, 0)
@@ -742,7 +818,7 @@ impl Outlook {
                 .ok_or("no local midnight")?;
             Ok(midnight.to_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string())
         };
-        let (from, to) = (encode(&utc(monday)?), encode(&utc(monday + Days::new(7))?));
+        let (from, to) = (encode(&utc(first)?), encode(&utc(first + Days::new(days))?));
         let mut events = Vec::new();
         for (index, calendar) in calendars.iter().enumerate() {
             // shortcut: one page of 200 events per calendar; page with @odata.nextLink if a week ever holds more.
@@ -814,6 +890,20 @@ impl Outlook {
             join_url,
             note,
         })
+    }
+
+    /// Saves a new event; Outlook sends the invitation when it has attendees.
+    pub fn create_event(&mut self, event: &NewEvent) -> Result<()> {
+        let url = format!("{API}/calendars/{}/events", encode(&event.calendar));
+        self.request("POST", &url, json!({}), Some(event_body(event)?))?;
+        Ok(())
+    }
+
+    /// Deletes an event; for a meeting you organize, Outlook sends the attendees a cancellation.
+    pub fn delete_event(&mut self, id: &str) -> Result<()> {
+        let url = format!("{API}/events/{}", encode(id));
+        self.request("DELETE", &url, json!({}), None)?;
+        Ok(())
     }
 
     /// Answers an invitation: `accept`, `tentativelyaccept` or `decline`; the organizer gets the answer.
@@ -1064,6 +1154,41 @@ mod tests {
             agenda_day(day(2026, 12, 21), day(2026, 12, 20)),
             "Morgen · ma 21 dec"
         );
+    }
+
+    #[test]
+    fn builds_new_event_bodies() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let mut event = NewEvent {
+            calendar: "c".into(),
+            subject: "Design review".into(),
+            start: day.and_hms_opt(0, 0, 0).unwrap(),
+            end: day.succ_opt().unwrap().and_hms_opt(0, 0, 0).unwrap(),
+            all_day: true,
+            teams: false,
+            location: "Harbor room".into(),
+            attendees: vec!["emma@example.com".into()],
+            description: String::new(),
+            repeat: Some("Weekly"),
+            reminder: None,
+            show_as: "Busy",
+        };
+        let body = event_body(&event).unwrap();
+        assert_eq!(body["Start"]["DateTime"], "2026-12-22T00:00:00");
+        assert_eq!(body["End"]["DateTime"], "2026-12-23T00:00:00");
+        assert_eq!(
+            body["Attendees"][0]["EmailAddress"]["Address"],
+            "emma@example.com"
+        );
+        assert_eq!(body["Recurrence"]["Pattern"]["DaysOfWeek"][0], "Tuesday");
+        assert_eq!(body["IsReminderOn"], false);
+        assert!(body.get("IsOnlineMeeting").is_none());
+        event.all_day = false;
+        event.teams = true;
+        event.repeat = None;
+        let body = event_body(&event).unwrap();
+        assert_eq!(body["OnlineMeetingProvider"], "TeamsForBusiness");
+        assert!(body.get("Recurrence").is_none());
     }
 
     #[test]

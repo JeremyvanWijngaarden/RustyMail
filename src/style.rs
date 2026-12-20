@@ -1,6 +1,6 @@
 //! The look from the RustyMail design: colors (light and dark), fonts, and widget styles.
 
-use iced::widget::{button, container, rule, svg, text_editor, text_input};
+use iced::widget::{button, container, rule, svg, text_editor, text_input, toggler};
 use iced::{Background, Border, Color, Element, Font, Length, Theme, font, theme::Palette};
 
 #[derive(Debug, Clone, Copy)]
@@ -194,6 +194,91 @@ pub fn event_button(
             radius: 6.0.into(),
         },
         ..button::Style::default()
+    }
+}
+
+/// The new-event card and dialog: a raised panel with a soft shadow.
+pub fn floating(c: Colors, background: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(background.into()),
+        text_color: Some(c.text),
+        border: Border {
+            color: c.line,
+            width: 1.0,
+            radius: radius.into(),
+        },
+        shadow: iced::Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.5),
+            offset: iced::Vector::new(0.0, 20.0),
+            blur_radius: 50.0,
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Dims the calendar behind the new-event dialog.
+pub fn backdrop(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Color::from_rgba8(5, 6, 8, 0.62).into()),
+        ..container::Style::default()
+    }
+}
+
+/// In person or Teams: the chosen card is outlined in the accent.
+pub fn choice_card(c: Colors, chosen: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, _| button::Style {
+        background: Some(Background::Color(if chosen {
+            c.accent_soft
+        } else {
+            c.panel2
+        })),
+        text_color: c.text,
+        border: Border {
+            color: if chosen { c.accent } else { c.line },
+            width: 1.0,
+            radius: 9.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+/// An on/off switch: accent when on, a line colour when off.
+pub fn switch(c: Colors) -> impl Fn(&Theme, toggler::Status) -> toggler::Style {
+    move |_, status| {
+        let (toggler::Status::Active { is_toggled }
+        | toggler::Status::Hovered { is_toggled }
+        | toggler::Status::Disabled { is_toggled }) = status;
+        toggler::Style {
+            background: Background::Color(if is_toggled { c.accent } else { c.line }),
+            background_border_width: 0.0,
+            background_border_color: Color::TRANSPARENT,
+            foreground: Background::Color(Color::WHITE),
+            foreground_border_width: 0.0,
+            foreground_border_color: Color::TRANSPARENT,
+            text_color: Some(c.text),
+            border_radius: None,
+            padding_ratio: 0.1,
+        }
+    }
+}
+
+/// The time being dragged out, or the slot a new event will take.
+pub fn selection(c: Colors) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(
+            Color {
+                a: 0.14,
+                ..c.accent
+            }
+            .into(),
+        ),
+        text_color: Some(c.text),
+        border: Border {
+            color: c.accent,
+            width: 2.0,
+            radius: 6.0.into(),
+        },
+        ..container::Style::default()
     }
 }
 

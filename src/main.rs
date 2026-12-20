@@ -83,6 +83,8 @@ enum Field {
     To,
     Cc,
     Bcc,
+    /// The attendees of a new event.
+    Attendees,
 }
 
 /// An address line: finished addresses as chips, and what is still being typed.
@@ -146,14 +148,6 @@ impl Compose {
             sending: false,
         }
     }
-
-    fn field(&mut self, field: Field) -> &mut Recipients {
-        match field {
-            Field::To => &mut self.to,
-            Field::Cc => &mut self.cc,
-            Field::Bcc => &mut self.bcc,
-        }
-    }
 }
 
 /// The banner under the header about installing or updating RustyMail.
@@ -210,11 +204,19 @@ struct App {
     calendars: Vec<Calendar>,
     /// Indexes into `calendars` the user switched off.
     hidden_calendars: HashSet<usize>,
-    /// Monday of the week `events` holds, once asked for.
-    week: Option<chrono::NaiveDate>,
+    /// (first day, days) that `events` holds, once asked for.
+    loaded: Option<(chrono::NaiveDate, u64)>,
     events: Vec<Event>,
     event: Option<String>,
     event_detail: Option<(String, EventDetail)>,
+    /// The event whose delete button was pressed once; the second press deletes it.
+    deleting: Option<String>,
+    /// A new event being filled in.
+    draft: Option<calendar::Draft>,
+    /// A slot being dragged out in the grid.
+    drag: Option<calendar::Drag>,
+    /// The day and height in the grid under the pointer, where a drag starts.
+    hover: Option<(chrono::NaiveDate, f32)>,
 }
 
 struct Pdf {
@@ -229,6 +231,16 @@ struct Pdf {
 impl App {
     fn colors(&self) -> Colors {
         if self.dark { style::DARK } else { style::LIGHT }
+    }
+
+    /// The chips a recipient field edits: the open mail's, or the new event's attendees.
+    fn recipients(&mut self, field: Field) -> Option<&mut Recipients> {
+        match field {
+            Field::Attendees => self.draft.as_mut().map(|draft| &mut draft.attendees),
+            Field::To => self.compose.as_mut().map(|compose| &mut compose.to),
+            Field::Cc => self.compose.as_mut().map(|compose| &mut compose.cc),
+            Field::Bcc => self.compose.as_mut().map(|compose| &mut compose.bcc),
+        }
     }
 
     fn open_event(&self) -> Option<&Event> {
@@ -333,7 +345,26 @@ enum Message {
     ShowMonth(chrono::NaiveDate),
     ShowRange(calendar::Range),
     ToggleCalendar(usize),
+    /// Shows one day in the day view, from the month.
+    OpenDay(chrono::NaiveDate),
     Events(chrono::NaiveDate, Result<Vec<Event>, String>),
+    /// Asks to confirm, or deletes the open event once confirmed.
+    DeleteEvent,
+    CancelDelete,
+    EventDeleted {
+        event: String,
+        done: Result<(), String>,
+    },
+    /// Opens the new-event form at the next hour.
+    NewEvent,
+    GridHover(chrono::NaiveDate, f32),
+    GridPress,
+    GridRelease,
+    Draft(calendar::Edit),
+    SaveDraft,
+    DiscardDraft,
+    /// The new event is saved; `true` when invitations went out.
+    DraftSaved(Result<bool, String>),
     OpenEvent(String),
     EventDetail(String, Result<EventDetail, String>),
     /// Answers the open invitation: `accept`, `tentativelyaccept` or `decline`.
@@ -503,6 +534,10 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::ClearSearch => {
+            // Esc closes a new event or a drag before it touches the search.
+            if app.draft.take().is_some() || app.drag.take().is_some() {
+                return Task::none();
+            }
             app.search.clear();
             match (app.searching.take(), app.folder.clone()) {
                 (Some(_), Some(folder)) => update(app, Message::SelectFolder(folder)),
@@ -897,34 +932,34 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::RecipientInput(field, typed) => {
-            let Some(compose) = &mut app.compose else {
+            let Some(recipients) = app.recipients(field) else {
                 return Task::none();
             };
             // A comma or semicolon finishes an address, as Enter does.
             match typed.strip_suffix([',', ';']) {
                 Some(done) => {
-                    compose.field(field).typing = done.to_owned();
+                    recipients.typing = done.to_owned();
                     update(app, Message::CommitRecipient(field))
                 }
                 None => {
-                    compose.field(field).typing = typed;
+                    recipients.typing = typed;
                     Task::none()
                 }
             }
         }
         Message::CommitRecipient(field) => {
-            if let Some(compose) = &mut app.compose
-                && let Err(error) = compose.field(field).commit()
+            if let Some(recipients) = app.recipients(field)
+                && let Err(error) = recipients.commit()
             {
                 app.status = error;
             }
             Task::none()
         }
         Message::RemoveRecipient(field, index) => {
-            if let Some(compose) = &mut app.compose
-                && index < compose.field(field).chips.len()
+            if let Some(recipients) = app.recipients(field)
+                && index < recipients.chips.len()
             {
-                compose.field(field).chips.remove(index);
+                recipients.chips.remove(index);
             }
             Task::none()
         }
@@ -1027,15 +1062,15 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 let calendars = session.run(|outlook| outlook.calendars());
                 return Task::batch([scroll, Task::perform(calendars, Message::Calendars)]);
             }
-            match app.week {
-                None => Task::batch([scroll, load_week(app)]),
+            match app.loaded {
+                None => Task::batch([scroll, load_events(app)]),
                 Some(_) => scroll,
             }
         }
         Message::Calendars(found) => match found {
             Ok(calendars) => {
                 app.calendars = calendars;
-                load_week(app)
+                load_events(app)
             }
             Err(error) => {
                 app.status = t!("status.error", error = error).into();
@@ -1045,11 +1080,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::GoTo(day) => {
             app.day = day;
             app.month = outlook::first_of_month(day);
-            if app.week.is_some() && app.week != Some(outlook::monday_of(day)) {
-                load_week(app)
-            } else {
-                Task::none()
-            }
+            reload_if_needed(app)
         }
         Message::ShowMonth(month) => {
             app.month = month;
@@ -1057,7 +1088,11 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::ShowRange(range) => {
             app.range = range;
-            Task::none()
+            reload_if_needed(app)
+        }
+        Message::OpenDay(day) => {
+            app.range = calendar::Range::Day;
+            update(app, Message::GoTo(day))
         }
         Message::ToggleCalendar(index) => {
             if !app.hidden_calendars.remove(&index) {
@@ -1065,8 +1100,8 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             }
             Task::none()
         }
-        Message::Events(monday, events) => {
-            if app.week == Some(monday) {
+        Message::Events(first, events) => {
+            if app.loaded.map(|(loaded, _)| loaded) == Some(first) {
                 match events {
                     Ok(events) => {
                         app.status = t!("status.events", count = events.len()).into();
@@ -1078,6 +1113,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::OpenEvent(id) => {
+            app.deleting = None;
             app.event = Some(id.clone());
             let Some(session) = &app.session else {
                 return Task::none();
@@ -1095,6 +1131,129 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::DeleteEvent => {
+            let (Some(session), Some(event)) = (&app.session, app.event.clone()) else {
+                return Task::none();
+            };
+            if app.deleting.as_ref() != Some(&event) {
+                app.deleting = Some(event);
+                return Task::none();
+            }
+            app.deleting = None;
+            let id = event.clone();
+            Task::perform(
+                session.run(move |outlook| outlook.delete_event(&id)),
+                move |done| Message::EventDeleted {
+                    event: event.clone(),
+                    done,
+                },
+            )
+        }
+        Message::CancelDelete => {
+            app.deleting = None;
+            Task::none()
+        }
+        Message::EventDeleted { event, done } => {
+            match done {
+                Ok(()) => {
+                    app.events.retain(|found| found.id != event);
+                    if app.event.as_ref() == Some(&event) {
+                        app.event = None;
+                    }
+                    app.status = t!("status.event_deleted").into();
+                }
+                Err(error) => app.status = t!("status.delete_failed", error = error).into(),
+            }
+            Task::none()
+        }
+        Message::NewEvent => {
+            let now = chrono::Local::now();
+            let start = if app.day == now.date_naive() {
+                (chrono::Timelike::hour(&now) + 1).min(23) * 60
+            } else {
+                9 * 60
+            };
+            app.draft = Some(calendar::Draft::new(app.day, start, start + 60, false));
+            iced::widget::operation::focus(calendar::DRAFT_TITLE)
+        }
+        Message::GridHover(date, y) => {
+            app.hover = Some((date, y));
+            if let Some(drag) = &mut app.drag {
+                drag.to = y;
+            }
+            Task::none()
+        }
+        Message::GridPress => {
+            if let Some((date, y)) = app.hover {
+                app.draft = None;
+                app.drag = Some(calendar::Drag {
+                    date,
+                    from: y,
+                    to: y,
+                });
+            }
+            Task::none()
+        }
+        Message::GridRelease => {
+            let Some(drag) = app.drag.take() else {
+                return Task::none();
+            };
+            let (start, end) = drag.minutes();
+            app.draft = Some(calendar::Draft::new(drag.date, start, end, true));
+            iced::widget::operation::focus(calendar::DRAFT_TITLE)
+        }
+        Message::Draft(edit) => {
+            if let Some(draft) = &mut app.draft {
+                draft.edit(edit);
+            }
+            Task::none()
+        }
+        Message::DiscardDraft => {
+            app.draft = None;
+            Task::none()
+        }
+        Message::SaveDraft => {
+            let (Some(session), Some(draft)) = (&app.session, &mut app.draft) else {
+                return Task::none();
+            };
+            if draft.saving {
+                return Task::none();
+            }
+            match draft.to_event(&app.calendars) {
+                Ok(event) => {
+                    draft.saving = true;
+                    let invites = !event.attendees.is_empty();
+                    Task::perform(
+                        session.run(move |outlook| outlook.create_event(&event)),
+                        move |done| Message::DraftSaved(done.map(|()| invites)),
+                    )
+                }
+                Err(error) => {
+                    app.status = error;
+                    Task::none()
+                }
+            }
+        }
+        Message::DraftSaved(done) => match done {
+            Ok(invites) => {
+                app.draft = None;
+                let task = load_events(app);
+                app.status = if invites {
+                    t!("status.invite_sent")
+                } else {
+                    t!("status.event_saved")
+                }
+                .into();
+                task
+            }
+            Err(error) => {
+                if let Some(draft) = &mut app.draft {
+                    draft.saving = false;
+                }
+                app.status = t!("status.event_failed", error = error).into();
+                Task::none()
+            }
+        },
         Message::Answer(action) => {
             let (Some(session), Some(event)) = (&app.session, app.event.clone()) else {
                 return Task::none();
@@ -1226,7 +1385,14 @@ fn view(app: &App) -> Element<'_, Message> {
         offer_view(&app.offer, c),
         row![rail_view(app, c), vline(), panes.height(Length::Fill)].height(Length::Fill),
     ];
-    stack![content, resize_edges()].into()
+    match app
+        .draft
+        .as_ref()
+        .filter(|draft| app.calendar && !draft.quick)
+    {
+        Some(draft) => stack![content, resize_edges(), calendar::dialog(app, draft, c)].into(),
+        None => stack![content, resize_edges()].into(),
+    }
 }
 
 fn pane_fill<'a>(content: Element<'a, Message>, c: Colors) -> Element<'a, Message> {
@@ -2434,21 +2600,29 @@ fn compose_view(compose: &Compose, c: Colors) -> Element<'_, Message> {
     .into()
 }
 
-/// Loads the week of the calendar's day from every calendar.
-fn load_week(app: &mut App) -> Task<Message> {
+/// Loads what the calendar shows, from every calendar.
+fn load_events(app: &mut App) -> Task<Message> {
     let Some(session) = app.session.clone() else {
         return Task::none();
     };
-    let monday = outlook::monday_of(app.day);
-    app.week = Some(monday);
+    let (first, days) = app.range.loads(app.day);
+    app.loaded = Some((first, days));
     app.events.clear();
     app.event = None;
     app.status = t!("status.loading_calendar").into();
     let calendars = app.calendars.clone();
     Task::perform(
-        session.run(move |outlook| outlook.week(&calendars, monday)),
-        move |events| Message::Events(monday, events),
+        session.run(move |outlook| outlook.events(&calendars, first, days)),
+        move |events| Message::Events(first, events),
     )
+}
+
+/// After moving or changing the view: loads again only when other days are on screen.
+fn reload_if_needed(app: &mut App) -> Task<Message> {
+    match app.loaded {
+        Some(loaded) if loaded != app.range.loads(app.day) => load_events(app),
+        _ => Task::none(),
+    }
 }
 
 fn subscription(app: &App) -> Subscription<Message> {
@@ -2473,6 +2647,7 @@ fn shortcut(event: iced::keyboard::Event) -> Option<Message> {
     };
     match key.as_ref() {
         Key::Character("k") if modifiers.command() => Some(Message::FocusSearch),
+        Key::Named(Named::Enter) if modifiers.command() => Some(Message::SaveDraft),
         Key::Named(Named::Escape) => Some(Message::ClearSearch),
         _ => None,
     }
