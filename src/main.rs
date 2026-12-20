@@ -1,14 +1,18 @@
 mod browser;
 mod html;
 mod outlook;
+mod style;
 
 use std::sync::{Arc, Mutex};
 
 use iced::widget::{
-    button, column, container, rich_text, row, rule, scrollable, span, text, text_editor,
-    text_input,
+    button, column, container, mouse_area, rich_text, row, rule, scrollable, space, span, stack,
+    text, text_editor, text_input, tooltip,
 };
-use iced::{Element, Font, Length, Subscription, Task, font};
+use iced::window::{self, Direction};
+use iced::{Alignment, Element, Font, Length, Padding, Subscription, Task, font};
+
+use style::{Colors, MONO, SANS, icon, icons, weight};
 
 use outlook::{Folder, Mail, MailBody, Outlook};
 
@@ -73,6 +77,10 @@ struct Compose {
 
 #[derive(Default)]
 struct App {
+    /// Follows the desktop's light or dark setting.
+    dark: bool,
+    /// Names on the To line of the open message.
+    body_to: Vec<String>,
     compose: Option<Compose>,
     /// A background refresh is under way; the next tick skips.
     refreshing: bool,
@@ -88,6 +96,10 @@ struct App {
 }
 
 impl App {
+    fn colors(&self) -> Colors {
+        if self.dark { style::DARK } else { style::LIGHT }
+    }
+
     fn open_mail(&self) -> Option<&Mail> {
         self.mails
             .iter()
@@ -99,6 +111,13 @@ impl App {
 #[derive(Debug, Clone)]
 enum Message {
     Connected(Result<Session, String>),
+    ThemeMode(iced::theme::Mode),
+    /// Our own title bar: the window has no decorations of the desktop.
+    WindowDrag,
+    WindowResize(Direction),
+    WindowMinimize,
+    WindowToggleMaximize,
+    WindowClose,
     Folders(Result<Vec<Folder>, String>),
     SelectFolder(String),
     Mails(String, Result<Vec<Mail>, String>),
@@ -135,7 +154,11 @@ fn boot() -> (App, Task<Message>) {
             .map(|outlook| Session(Arc::new(Mutex::new(outlook))))
             .map_err(|error| error.to_string())
     });
-    (app, Task::perform(connect, Message::Connected))
+    let theme = iced::system::theme().map(Message::ThemeMode);
+    (
+        app,
+        Task::batch([Task::perform(connect, Message::Connected), theme]),
+    )
 }
 
 fn update(app: &mut App, message: Message) -> Task<Message> {
@@ -145,6 +168,17 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             let folders = session.run(|outlook| outlook.folders());
             app.session = Some(session);
             Task::perform(folders, Message::Folders)
+        }
+        Message::WindowDrag => window::latest().and_then(window::drag),
+        Message::WindowResize(direction) => {
+            window::latest().and_then(move |id| window::drag_resize(id, direction))
+        }
+        Message::WindowMinimize => window::latest().and_then(|id| window::minimize(id, true)),
+        Message::WindowToggleMaximize => window::latest().and_then(window::toggle_maximize),
+        Message::WindowClose => window::latest().and_then(window::close),
+        Message::ThemeMode(mode) => {
+            app.dark = mode == iced::theme::Mode::Dark;
+            Task::none()
         }
         Message::Connected(Err(error)) | Message::Folders(Err(error)) => {
             app.status = format!("Fout: {error}");
@@ -225,6 +259,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             app.open = Some(id.clone());
             app.body = plain_spans("Laden…");
             app.body_html = None;
+            app.body_to.clear();
             let Some(mail) = app.open_mail() else {
                 return Task::none();
             };
@@ -249,13 +284,14 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::batch([body, mark])
         }
         Message::Body(id, body) => {
-            let (spans, original) = match body {
+            let (spans, original, to) = match body {
                 Ok(MailBody {
                     html: true,
                     content,
-                }) => (html::render(&content), Some(content)),
-                Ok(MailBody { content, .. }) => (plain_spans(&content), None),
-                Err(error) => (plain_spans(&format!("Fout: {error}")), None),
+                    to,
+                }) => (html::render(&content), Some(content), to),
+                Ok(MailBody { content, to, .. }) => (plain_spans(&content), None, to),
+                Err(error) => (plain_spans(&format!("Fout: {error}")), None, Vec::new()),
             };
             // A reply opened while the original was still loading gets its quote now.
             if let Some(compose) = &mut app.compose
@@ -269,6 +305,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if app.open.as_ref() == Some(&id) {
                 app.body = spans;
                 app.body_html = original;
+                app.body_to = to;
             }
             Task::none()
         }
@@ -322,7 +359,14 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 };
                 app.compose = Some(Compose {
                     answers: Some((how, mail.id.clone())),
-                    quote_header: format!("Van: {} · {}", mail.sender(), mail.received()),
+                    quote_header: match mail.received_at() {
+                        Some(at) => format!(
+                            "Op {} schreef {}:",
+                            outlook::long_time(&at, " om "),
+                            mail.sender()
+                        ),
+                        None => format!("{} schreef:", mail.sender()),
+                    },
                     quote: html::plain(&app.body),
                     to,
                     subject: format!("{prefix}: {}", mail.subject()),
@@ -407,78 +451,489 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
 }
 
 fn view(app: &App) -> Element<'_, Message> {
-    let bold = Font {
-        weight: font::Weight::Bold,
-        ..Font::DEFAULT
-    };
-    let selected = |yes: bool| if yes { button::primary } else { button::text };
+    let c = app.colors();
+    let line = || rule::horizontal(1).style(style::line(c));
+    let vline = || rule::vertical(1).style(style::line(c));
 
-    let folders = column(app.folders.iter().map(|folder| {
-        let label = match folder.unread_item_count {
-            0 => text(&folder.display_name),
-            unread => text(format!("{} ({unread})", folder.display_name)).font(bold),
-        };
-        button(label)
-            .width(Length::Fill)
-            .style(selected(app.folder.as_ref() == Some(&folder.id)))
-            .on_press(Message::SelectFolder(folder.id.clone()))
-            .into()
-    }))
-    .spacing(2);
-
-    let mails = column(app.mails.iter().map(|mail| {
-        let font = if mail.is_read { Font::DEFAULT } else { bold };
-        button(column![
-            text(mail.sender()).font(font),
-            text(mail.subject()).size(13),
-            text(mail.received()).size(11),
-        ])
-        .width(Length::Fill)
-        .style(selected(app.open.as_ref() == Some(&mail.id)))
-        .on_press(Message::Open(mail.id.clone()))
-        .into()
-    }))
-    .spacing(2);
+    let header = container(
+        row![
+            container(icon(icons::MAIL, 14.0, c.on_accent))
+                .center(22)
+                .style(style::rounded(c.accent, 6.0)),
+            text("RustyMail")
+                .size(14)
+                .font(weight(SANS, font::Weight::Bold)),
+            text("v0.1").size(11).font(MONO).color(c.muted),
+            space::horizontal(),
+            icon(icons::REFRESH, 14.0, c.muted),
+            text(&app.status)
+                .size(12)
+                .color(c.muted)
+                .wrapping(text::Wrapping::None),
+            row![
+                icon_button(
+                    icons::MINIMIZE,
+                    "Minimaliseren",
+                    Some(Message::WindowMinimize),
+                    c
+                ),
+                icon_button(
+                    icons::MAXIMIZE,
+                    "Maximaliseren",
+                    Some(Message::WindowToggleMaximize),
+                    c
+                ),
+                icon_button(icons::CLOSE, "Sluiten", Some(Message::WindowClose), c),
+            ]
+            .spacing(2),
+        ]
+        .spacing(9)
+        .align_y(Alignment::Center),
+    )
+    .center_y(44)
+    .padding(Padding {
+        top: 0.0,
+        right: 8.0,
+        bottom: 0.0,
+        left: 14.0,
+    })
+    .style(style::pane(c.panel2, c));
+    let header = mouse_area(header)
+        .on_press(Message::WindowDrag)
+        .on_double_click(Message::WindowToggleMaximize);
 
     let reading: Element<'_, Message> = match (&app.compose, app.open_mail()) {
-        (Some(compose), _) => compose_view(compose),
-        (None, Some(mail)) => column![
-            row![
-                text(mail.subject()).size(20).font(bold).width(Length::Fill),
-                button("Openen in browser")
-                    .style(button::secondary)
-                    .on_press_maybe(app.body_html.as_ref().map(|_| Message::OpenInBrowser)),
-                button("Beantwoorden").on_press(Message::Respond(Respond::Reply)),
-                button("Allen beantwoorden").on_press(Message::Respond(Respond::ReplyAll)),
-                button("Doorsturen").on_press(Message::Respond(Respond::Forward)),
+        (Some(compose), _) => compose_view(compose, c),
+        (None, Some(mail)) => reading_view(app, mail, c),
+        (None, None) => container(
+            column![
+                icon(icons::MAIL, 32.0, c.muted),
+                text("Kies een bericht").color(c.muted)
             ]
-            .spacing(8),
-            text(format!("{} · {}", mail.sender(), mail.received())).size(12),
-            rule::horizontal(1),
-            scrollable(body_view(&app.body)).height(Length::Fill),
-        ]
-        .spacing(8)
+            .spacing(10)
+            .align_x(Alignment::Center),
+        )
+        .center(Length::Fill)
         .into(),
-        (None, None) => text("Kies een bericht").into(),
     };
 
+    let content = column![
+        header,
+        line(),
+        row![
+            sidebar_view(app, c),
+            vline(),
+            list_view(app, c),
+            vline(),
+            container(reading)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(style::pane(c.panel, c)),
+        ]
+        .height(Length::Fill),
+    ];
+    stack![content, resize_edges()].into()
+}
+
+/// Thin invisible borders to resize the window by, as the desktop's frame is gone.
+fn resize_edges<'a>() -> Element<'a, Message> {
+    use iced::mouse::Interaction::{
+        ResizingDiagonallyDown as Down, ResizingDiagonallyUp as Up,
+        ResizingHorizontally as Sideways, ResizingVertically as Upright,
+    };
+    let (fill, edge) = (Length::Fill, Length::Fixed(5.0));
+    let grip = |direction: Direction, cursor, width: Length, height: Length| {
+        mouse_area(space().width(width).height(height))
+            .on_press(Message::WindowResize(direction))
+            .interaction(cursor)
+    };
     column![
         row![
-            button("Nieuw bericht").on_press(Message::NewMail),
-            text(&app.status).size(12),
-        ]
-        .spacing(12)
-        .align_y(iced::Alignment::Center),
+            grip(Direction::NorthWest, Down, edge, edge),
+            grip(Direction::North, Upright, fill, edge),
+            grip(Direction::NorthEast, Up, edge, edge),
+        ],
         row![
-            scrollable(folders).width(200),
-            scrollable(mails).width(340),
-            container(reading).padding(12).width(Length::Fill),
+            grip(Direction::West, Sideways, edge, fill),
+            space::horizontal(),
+            grip(Direction::East, Sideways, edge, fill),
+        ]
+        .height(fill),
+        row![
+            grip(Direction::SouthWest, Up, edge, edge),
+            grip(Direction::South, Upright, fill, edge),
+            grip(Direction::SouthEast, Down, edge, edge),
+        ],
+    ]
+    .into()
+}
+
+fn sidebar_view(app: &App, c: Colors) -> Element<'_, Message> {
+    let new_mail = button(
+        row![
+            icon(icons::PEN, 16.0, c.on_accent),
+            text("Nieuw bericht").font(weight(SANS, font::Weight::Semibold)),
         ]
         .spacing(8)
+        .align_y(Alignment::Center)
+        .height(Length::Fill),
+    )
+    .height(38)
+    .width(Length::Fill)
+    .padding([0, 12])
+    .style(style::accent_button(c))
+    .on_press(Message::NewMail);
+
+    let folders = column(app.folders.iter().enumerate().map(|(index, folder)| {
+        let selected = app.folder.as_ref() == Some(&folder.id);
+        let unread = folder.unread_item_count;
+        let name_font = if selected || unread > 0 {
+            weight(SANS, font::Weight::Semibold)
+        } else {
+            SANS
+        };
+        let count: Element<'_, Message> = match unread {
+            0 => space::horizontal().width(0).into(),
+            unread => text(unread.to_string())
+                .size(11)
+                .font(weight(MONO, font::Weight::Semibold))
+                .color(c.accent)
+                .into(),
+        };
+        button(
+            row![
+                icon(
+                    folder_icon(index, &folder.display_name),
+                    16.0,
+                    if selected { c.accent } else { c.muted }
+                ),
+                text(&folder.display_name)
+                    .font(name_font)
+                    .wrapping(text::Wrapping::None),
+                space::horizontal(),
+                count,
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .height(Length::Fill),
+        )
+        .height(32)
+        .width(Length::Fill)
+        .padding([0, 10])
+        .style(style::row_button(c, selected, 7.0))
+        .on_press(Message::SelectFolder(folder.id.clone()))
+        .into()
+    }))
+    .spacing(1);
+
+    container(
+        column![
+            new_mail,
+            container(text("Mappen").size(11).font(MONO).color(c.muted)).padding(Padding {
+                top: 14.0,
+                right: 10.0,
+                bottom: 6.0,
+                left: 10.0
+            }),
+            scrollable(folders).height(Length::Fill),
+        ]
+        .spacing(0),
+    )
+    .width(240)
+    .height(Length::Fill)
+    .padding([14, 10])
+    .style(style::pane(c.panel2, c))
+    .into()
+}
+
+/// The inbox comes first (see `Outlook::folders`); the others go by their usual names.
+fn folder_icon(index: usize, name: &str) -> &'static str {
+    let name = name.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
+    if index == 0 {
+        icons::INBOX
+    } else if has(&["verzonden", "sent"]) {
+        icons::SENT
+    } else if has(&["concept", "draft"]) {
+        icons::DRAFT
+    } else if has(&["archie", "archive"]) {
+        icons::ARCHIVE
+    } else if has(&["verwijderd", "deleted"]) {
+        icons::TRASH
+    } else if has(&["ongewenst", "junk"]) {
+        icons::JUNK
+    } else {
+        icons::FOLDER
+    }
+}
+
+fn list_view(app: &App, c: Colors) -> Element<'_, Message> {
+    let folder = app
+        .folders
+        .iter()
+        .find(|folder| app.folder.as_ref() == Some(&folder.id));
+    let head = row![
+        text(folder.map_or("", |folder| folder.display_name.as_str()))
+            .size(16)
+            .font(weight(SANS, font::Weight::Bold))
+            .wrapping(text::Wrapping::None),
+        text(format!(
+            "{} ongelezen",
+            folder.map_or(0, |folder| folder.unread_item_count)
+        ))
+        .size(11)
+        .font(MONO)
+        .color(c.muted),
+        space::horizontal(),
+        icon_button(icons::REFRESH, "Vernieuwen", Some(Message::Tick), c),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let today = chrono::Local::now().date_naive();
+    let mut items: Vec<Element<'_, Message>> = Vec::new();
+    let mut group = None;
+    for mail in &app.mails {
+        let at = mail.received_at();
+        let label = at.map(|at| outlook::day_group(&at, today));
+        if label.is_some() && label != group {
+            items.push(
+                container(
+                    text(label.clone().unwrap_or_default())
+                        .size(11)
+                        .font(MONO)
+                        .color(c.muted),
+                )
+                .padding(Padding {
+                    top: 12.0,
+                    right: 16.0,
+                    bottom: 6.0,
+                    left: 16.0,
+                })
+                .into(),
+            );
+            group = label;
+        }
+        let time = at
+            .map(|at| outlook::list_time(&at, today))
+            .unwrap_or_default();
+        items.push(mail_row(mail, app.open.as_ref() == Some(&mail.id), time, c));
+    }
+
+    container(column![
+        container(head).center_y(52).padding(Padding {
+            top: 0.0,
+            right: 10.0,
+            bottom: 0.0,
+            left: 18.0
+        }),
+        rule::horizontal(1).style(style::line(c)),
+        scrollable(column(items).padding(Padding {
+            top: 0.0,
+            right: 6.0,
+            bottom: 8.0,
+            left: 6.0
+        }))
+        .height(Length::Fill),
+    ])
+    .width(380)
+    .height(Length::Fill)
+    .style(style::pane(c.panel, c))
+    .into()
+}
+
+fn mail_row(mail: &Mail, selected: bool, time: String, c: Colors) -> Element<'_, Message> {
+    let unread = !mail.is_read;
+    let strong = weight(
+        SANS,
+        if unread {
+            font::Weight::Semibold
+        } else {
+            font::Weight::Medium
+        },
+    );
+    let dot: Element<'_, Message> = if unread {
+        container(space())
+            .width(6)
+            .height(6)
+            .style(style::rounded(c.accent, 3.0))
+            .into()
+    } else {
+        space().width(6).into()
+    };
+    let attachment: Element<'_, Message> = if mail.has_attachments {
+        icon(icons::ATTACHMENT, 13.0, c.muted)
+    } else {
+        space().width(0).into()
+    };
+    let top = row![
+        text(style::clip(mail.sender(), 32))
+            .font(strong)
+            .wrapping(text::Wrapping::None),
+        space::horizontal(),
+        attachment,
+        text(time)
+            .size(11)
+            .font(MONO)
+            .color(if unread { c.accent } else { c.muted }),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    let lines = column![
+        top,
+        text(style::clip(mail.subject(), 40))
+            .font(strong)
+            .wrapping(text::Wrapping::None),
+        text(style::clip(mail.preview(), 52))
+            .size(12.5)
+            .color(c.muted)
+            .wrapping(text::Wrapping::None),
+    ]
+    .spacing(1);
+    button(
+        row![
+            container(dot).padding(Padding {
+                top: 13.0,
+                ..Padding::ZERO
+            }),
+            style::avatar(mail.sender(), 32.0),
+            container(lines).width(Length::Fill).clip(true),
+        ]
+        .spacing(8),
+    )
+    .width(Length::Fill)
+    .padding(Padding {
+        top: 11.0,
+        right: 14.0,
+        bottom: 11.0,
+        left: 6.0,
+    })
+    .style(style::row_button(c, selected, 8.0))
+    .on_press(Message::Open(mail.id.clone()))
+    .into()
+}
+
+fn reading_view<'a>(app: &'a App, mail: &'a Mail, c: Colors) -> Element<'a, Message> {
+    let toolbar = row![
+        outline_button(
+            icons::REPLY,
+            "Beantwoorden",
+            Some(Message::Respond(Respond::Reply)),
+            c
+        ),
+        outline_button(
+            icons::REPLY_ALL,
+            "Allen",
+            Some(Message::Respond(Respond::ReplyAll)),
+            c
+        ),
+        outline_button(
+            icons::FORWARD,
+            "Doorsturen",
+            Some(Message::Respond(Respond::Forward)),
+            c
+        ),
+        space::horizontal(),
+        outline_button(
+            icons::EXTERNAL,
+            "Openen in browser",
+            app.body_html.as_ref().map(|_| Message::OpenInBrowser),
+            c
+        ),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    let to: Element<'_, Message> = if app.body_to.is_empty() {
+        space().into()
+    } else {
+        text(format!("Aan: {}", app.body_to.join(", ")))
+            .size(12.5)
+            .color(c.muted)
+            .into()
+    };
+    let sender = row![
+        style::avatar(mail.sender(), 40.0),
+        column![
+            text(mail.sender()).font(weight(SANS, font::Weight::Semibold)),
+            to
+        ]
+        .width(Length::Fill),
+        text(
+            mail.received_at()
+                .map(|at| outlook::long_time(&at, " · "))
+                .unwrap_or_default()
+        )
+        .size(11)
+        .font(MONO)
+        .color(c.muted),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    column![
+        container(toolbar).height(52).padding([0, 16]).center_y(52),
+        rule::horizontal(1).style(style::line(c)),
+        scrollable(
+            column![
+                text(mail.subject())
+                    .size(22)
+                    .font(weight(SANS, font::Weight::Bold)),
+                sender,
+                body_view(&app.body),
+            ]
+            .spacing(18)
+            .padding([26, 32])
+            .max_width(820)
+        )
         .height(Length::Fill),
     ]
-    .padding(8)
-    .spacing(8)
+    .into()
+}
+
+fn outline_button<'a>(
+    paths: &'static str,
+    label: &'a str,
+    on_press: Option<Message>,
+    c: Colors,
+) -> Element<'a, Message> {
+    button(
+        row![
+            icon(paths, 15.0, c.text),
+            text(label)
+                .size(12.5)
+                .font(weight(SANS, font::Weight::Medium))
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .height(Length::Fill),
+    )
+    .height(30)
+    .padding([0, 10])
+    .style(style::outline_button(c))
+    .on_press_maybe(on_press)
+    .into()
+}
+
+/// An icon-only button; `label` shows as its tooltip.
+fn icon_button<'a>(
+    paths: &'static str,
+    label: &'a str,
+    on_press: Option<Message>,
+    c: Colors,
+) -> Element<'a, Message> {
+    tooltip(
+        button(icon(paths, 18.0, c.muted))
+            .width(30)
+            .height(30)
+            .padding(6)
+            .style(style::icon_button(c))
+            .on_press_maybe(on_press),
+        container(text(label).size(12))
+            .padding([4, 8])
+            .style(style::rounded(c.panel2, 6.0)),
+        tooltip::Position::Bottom,
+    )
     .into()
 }
 
@@ -504,16 +959,19 @@ fn body_view(spans: &[html::Span]) -> Element<'_, Message> {
                 } else {
                     font::Style::Normal
                 },
-                ..Font::DEFAULT
+                ..SANS
             };
             span(part.text.as_str())
                 .font(font)
-                .size(if part.heading { 20 } else { 15 })
+                .size(if part.heading { 20 } else { 14 })
                 .underline(part.link.is_some())
                 .link_maybe(part.link.clone())
         })
         .collect();
-    rich_text(spans).on_link_click(Message::OpenLink).into()
+    rich_text(spans)
+        .line_height(1.6)
+        .on_link_click(Message::OpenLink)
+        .into()
 }
 
 /// Opens an http(s) or mailto link in the user's own browser or mail handler.
@@ -567,71 +1025,160 @@ fn open_externally(target: &std::ffi::OsStr) -> std::io::Result<()> {
     Ok(())
 }
 
-fn compose_view(compose: &Compose) -> Element<'_, Message> {
+fn compose_view(compose: &Compose, c: Colors) -> Element<'_, Message> {
     let editable = !compose.sending;
     let how = compose.answers.as_ref().map(|(how, _)| *how);
-    let to_input = text_input("Aan (meerdere met ; of ,)", &compose.to)
-        .on_input_maybe(editable.then_some(Message::EditTo));
-    let header: Element<'_, Message> = if how == Some(Respond::Forward) {
-        column![text(&compose.subject).size(20), to_input]
-            .spacing(6)
-            .into()
-    } else if how.is_some() {
+    let title = match how {
+        None => "Nieuw bericht",
+        Some(Respond::Reply) => "Beantwoorden",
+        Some(Respond::ReplyAll) => "Allen beantwoorden",
+        Some(Respond::Forward) => "Doorsturen",
+    };
+    let field = |label: &'static str, content: Element<'static, Message>| -> Element<'_, Message> {
         column![
-            text(&compose.subject).size(20),
-            text(format!("Aan: {}", compose.to)).size(12),
+            container(
+                row![text(label).size(12.5).color(c.muted).width(74), content]
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+            )
+            .height(44)
+            .padding([0, 20])
+            .center_y(44),
+            rule::horizontal(1).style(style::line(c)),
         ]
-        .spacing(4)
-        .into()
-    } else {
-        column![
-            to_input,
-            text_input("Onderwerp", &compose.subject)
-                .on_input_maybe(editable.then_some(Message::EditSubject)),
-        ]
-        .spacing(6)
         .into()
     };
+    let subject_font = weight(SANS, font::Weight::Semibold);
+    let to: Element<'_, Message> = match how {
+        Some(Respond::Reply | Respond::ReplyAll) => text(compose.to.clone()).into(),
+        _ => text_input("Ontvangers, gescheiden door ; of ,", &compose.to)
+            .on_input_maybe(editable.then_some(Message::EditTo))
+            .style(style::bare_input(c))
+            .padding(0)
+            .into(),
+    };
+    let subject: Element<'_, Message> = match how {
+        None => text_input("Onderwerp", &compose.subject)
+            .on_input_maybe(editable.then_some(Message::EditSubject))
+            .style(style::bare_input(c))
+            .font(subject_font)
+            .size(14)
+            .padding(0)
+            .into(),
+        Some(_) => text(compose.subject.clone())
+            .size(14)
+            .font(subject_font)
+            .into(),
+    };
     let quote: Element<'_, Message> = if how.is_some() {
-        column![
-            rule::horizontal(1),
-            text(&compose.quote_header).size(12),
-            scrollable(text(&compose.quote).size(13)).height(Length::Fill),
-        ]
-        .spacing(6)
+        container(
+            container(
+                column![
+                    text(&compose.quote_header)
+                        .size(11)
+                        .font(MONO)
+                        .color(c.muted),
+                    scrollable(text(&compose.quote).size(12.5).color(c.muted)),
+                ]
+                .spacing(4),
+            )
+            .padding([12, 14])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(style::rounded(c.panel2, 8.0)),
+        )
+        .padding(Padding {
+            top: 0.0,
+            right: 20.0,
+            bottom: 12.0,
+            left: 20.0,
+        })
         .height(Length::FillPortion(1))
         .into()
     } else {
-        column![].into()
+        space().into()
     };
+    let send = button(
+        row![
+            icon(icons::SENT, 15.0, c.on_accent),
+            text(if compose.sending {
+                "Versturen…"
+            } else {
+                "Verzenden"
+            })
+            .font(weight(SANS, font::Weight::Semibold)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .height(Length::Fill),
+    )
+    .height(36)
+    .padding([0, 14])
+    .style(style::accent_button(c))
+    .on_press_maybe(editable.then_some(Message::Send));
+
     column![
-        header,
+        container(
+            row![
+                text(title).size(15).font(weight(SANS, font::Weight::Bold)),
+                space::horizontal(),
+                icon_button(
+                    icons::CLOSE,
+                    "Sluiten zonder versturen",
+                    editable.then_some(Message::Discard),
+                    c
+                ),
+            ]
+            .align_y(Alignment::Center)
+        )
+        .height(52)
+        .padding(Padding {
+            top: 0.0,
+            right: 16.0,
+            bottom: 0.0,
+            left: 20.0
+        })
+        .center_y(52),
+        rule::horizontal(1).style(style::line(c)),
+        field("Aan", to),
+        field("Onderwerp", subject),
         text_editor(&compose.body)
             .placeholder("Typ je bericht…")
             .on_action(Message::EditBody)
+            .style(style::bare_editor(c))
+            .size(14)
+            .padding([22, 24])
             .height(Length::FillPortion(2)),
-        row![
-            button(if compose.sending {
-                "Versturen…"
-            } else {
-                "Versturen"
-            })
-            .on_press_maybe(editable.then_some(Message::Send)),
-            button("Weggooien")
-                .style(button::secondary)
-                .on_press_maybe(editable.then_some(Message::Discard)),
-        ]
-        .spacing(8),
         quote,
+        rule::horizontal(1).style(style::line(c)),
+        container(
+            row![
+                send,
+                space::horizontal(),
+                icon_button(
+                    icons::TRASH,
+                    "Concept weggooien",
+                    editable.then_some(Message::Discard),
+                    c
+                ),
+            ]
+            .align_y(Alignment::Center)
+        )
+        .height(64)
+        .padding([0, 20])
+        .center_y(64),
     ]
-    .spacing(8)
     .into()
 }
 
 fn subscription(app: &App) -> Subscription<Message> {
+    let theme = iced::system::theme_changes().map(Message::ThemeMode);
     match app.session {
-        Some(_) => iced::time::every(REFRESH_EVERY).map(|_| Message::Tick),
-        None => Subscription::none(),
+        Some(_) => Subscription::batch([
+            theme,
+            iced::time::every(REFRESH_EVERY).map(|_| Message::Tick),
+        ]),
+        None => theme,
     }
 }
 
@@ -639,6 +1186,13 @@ fn main() -> iced::Result {
     iced::application(boot, update, view)
         .subscription(subscription)
         .title("RustyMail")
-        .window_size((1100.0, 700.0))
+        .settings(iced::Settings {
+            default_font: SANS,
+            default_text_size: 13.into(),
+            ..iced::Settings::default()
+        })
+        .theme(|app: &App| style::theme(app.dark))
+        .decorations(false)
+        .window_size((1280.0, 820.0))
         .run()
 }

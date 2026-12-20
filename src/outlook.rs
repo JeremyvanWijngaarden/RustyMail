@@ -5,6 +5,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Datelike, Local, NaiveDate};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -43,6 +44,8 @@ struct Page<T> {
 
 #[derive(Debug, Clone)]
 pub struct MailBody {
+    /// Names (or addresses) on the To line.
+    pub to: Vec<String>,
     pub html: bool,
     pub content: String,
 }
@@ -66,6 +69,10 @@ pub struct Mail {
     received_date_time: String,
     #[serde(default)]
     pub is_read: bool,
+    #[serde(default)]
+    body_preview: Option<String>,
+    #[serde(default)]
+    pub has_attachments: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -101,16 +108,54 @@ impl Mail {
             .unwrap_or("(onbekend)")
     }
 
-    /// Received time in the local time zone.
-    pub fn received(&self) -> String {
-        chrono::DateTime::parse_from_rfc3339(&self.received_date_time)
-            .map(|time| {
-                time.with_timezone(&chrono::Local)
-                    .format("%Y-%m-%d %H:%M")
-                    .to_string()
-            })
-            .unwrap_or_else(|_| self.received_date_time.clone())
+    /// The first words of the body, as Outlook gives them for the message list.
+    pub fn preview(&self) -> &str {
+        self.body_preview.as_deref().unwrap_or_default()
     }
+
+    pub fn received_at(&self) -> Option<DateTime<Local>> {
+        DateTime::parse_from_rfc3339(&self.received_date_time)
+            .ok()
+            .map(|time| time.with_timezone(&Local))
+    }
+}
+
+const DAYS: [&str; 7] = ["ma", "di", "wo", "do", "vr", "za", "zo"];
+const MONTHS: [&str; 12] = [
+    "jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec",
+];
+
+fn day_and_month(at: &DateTime<Local>) -> String {
+    format!(
+        "{} {} {}",
+        DAYS[at.weekday().num_days_from_monday() as usize],
+        at.day(),
+        MONTHS[at.month0() as usize]
+    )
+}
+
+/// Time in the message list: the hour today, the weekday this week, else the date.
+pub fn list_time(at: &DateTime<Local>, today: NaiveDate) -> String {
+    match (today - at.date_naive()).num_days() {
+        0 => at.format("%H:%M").to_string(),
+        1..=6 => DAYS[at.weekday().num_days_from_monday() as usize].to_owned(),
+        _ => format!("{} {}", at.day(), MONTHS[at.month0() as usize]),
+    }
+}
+
+/// The heading above a day's messages in the list.
+pub fn day_group(at: &DateTime<Local>, today: NaiveDate) -> String {
+    match (today - at.date_naive()).num_days() {
+        0 => "Vandaag".into(),
+        1 => "Gisteren".into(),
+        _ if at.year() == today.year() => day_and_month(at),
+        _ => format!("{} {}", day_and_month(at), at.year()),
+    }
+}
+
+/// "zo 20 dec · 09:41", with `joiner` between date and time.
+pub fn long_time(at: &DateTime<Local>, joiner: &str) -> String {
+    format!("{}{joiner}{}", day_and_month(at), at.format("%H:%M"))
 }
 
 #[derive(Debug)]
@@ -220,7 +265,7 @@ impl Outlook {
 
     pub fn messages(&mut self, folder_id: &str, count: usize) -> Result<Vec<Mail>> {
         let url = format!(
-            "{API}/mailfolders/{}/messages?$top={count}&$select=Subject,From,ReceivedDateTime,IsRead&$orderby=ReceivedDateTime%20desc",
+            "{API}/mailfolders/{}/messages?$top={count}&$select=Subject,From,ReceivedDateTime,IsRead,BodyPreview,HasAttachments&$orderby=ReceivedDateTime%20desc",
             encode(folder_id)
         );
         Ok(
@@ -231,10 +276,21 @@ impl Outlook {
 
     /// The message body as Outlook stores it: HTML or plain text.
     pub fn body(&mut self, id: &str) -> Result<MailBody> {
-        let url = format!("{API}/messages/{}?$select=Body", encode(id));
+        let url = format!("{API}/messages/{}?$select=Body,ToRecipients", encode(id));
         let message = self.request("GET", &url, json!({}), None)?;
         let body = &message["Body"];
+        let to = message["ToRecipients"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|recipient| {
+                let address = &recipient["EmailAddress"];
+                address["Name"].as_str().or(address["Address"].as_str())
+            })
+            .map(str::to_owned)
+            .collect();
         Ok(MailBody {
+            to,
             html: body["ContentType"]
                 .as_str()
                 .is_some_and(|kind| kind.eq_ignore_ascii_case("html")),
@@ -422,6 +478,20 @@ mod tests {
     }
 
     #[test]
+    fn formats_dutch_dates() {
+        use chrono::TimeZone;
+        let at = Local.with_ymd_and_hms(2026, 12, 20, 9, 41, 0).unwrap();
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        assert_eq!(list_time(&at, day(2026, 12, 20)), "09:41");
+        assert_eq!(list_time(&at, day(2026, 12, 22)), "zo");
+        assert_eq!(list_time(&at, day(2027, 1, 5)), "20 dec");
+        assert_eq!(day_group(&at, day(2026, 12, 21)), "Gisteren");
+        assert_eq!(day_group(&at, day(2026, 12, 28)), "zo 20 dec");
+        assert_eq!(day_group(&at, day(2027, 2, 1)), "zo 20 dec 2026");
+        assert_eq!(long_time(&at, " · "), "zo 20 dec · 09:41");
+    }
+
+    #[test]
     fn encodes_base64_ids() {
         assert_eq!(encode("AAMk/a+b=="), "AAMk%2Fa%2Bb%3D%3D");
     }
@@ -437,7 +507,7 @@ mod tests {
             (mail.subject(), mail.sender()),
             ("(geen onderwerp)", "hans@example.com")
         );
-        assert_eq!(mail.received().len(), "2026-12-20 01:00".len());
+        assert!(mail.received_at().is_some());
         assert!(is_login_page(
             "https://login.microsoftonline.com/common/oauth2"
         ));
