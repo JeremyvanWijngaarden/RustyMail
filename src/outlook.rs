@@ -258,10 +258,23 @@ impl Outlook {
         Ok(())
     }
 
-    /// Replies to the sender; Outlook adds the quoted original and keeps the thread.
-    pub fn reply(&mut self, id: &str, text: &str) -> Result<()> {
-        let url = format!("{API}/messages/{}/reply", encode(id));
+    /// Replies to the sender, or with `all` to everyone; Outlook adds the quoted original and keeps the thread.
+    pub fn reply(&mut self, id: &str, text: &str, all: bool) -> Result<()> {
+        let action = if all { "replyall" } else { "reply" };
+        let url = format!("{API}/messages/{}/{action}", encode(id));
         let body = json!({"Comment": text_to_html(text)});
+        self.request("POST", &url, json!({}), Some(body))?;
+        Ok(())
+    }
+
+    /// Forwards a message with its attachments; `text` goes above the original.
+    pub fn forward(&mut self, id: &str, to: &[String], text: &str) -> Result<()> {
+        let url = format!("{API}/messages/{}/forward", encode(id));
+        let recipients: Vec<Value> = to
+            .iter()
+            .map(|address| json!({"EmailAddress": {"Address": address}}))
+            .collect();
+        let body = json!({"Comment": text_to_html(text), "ToRecipients": recipients});
         self.request("POST", &url, json!({}), Some(body))?;
         Ok(())
     }

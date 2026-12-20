@@ -51,9 +51,17 @@ fn background<T: Send + 'static>(
     }
 }
 
-/// A new mail, or a reply when `reply_to` holds the id of the message answered.
+/// How a compose answers an existing message.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Respond {
+    Reply,
+    ReplyAll,
+    Forward,
+}
+
+/// A new mail, or an answer when `answers` holds how and the id of the original.
 struct Compose {
-    reply_to: Option<String>,
+    answers: Option<(Respond, String)>,
     /// For a reply: who wrote the original and when, and its text, shown under the editor.
     quote_header: String,
     quote: String,
@@ -106,7 +114,7 @@ enum Message {
         done: Result<(), String>,
     },
     NewMail,
-    Reply,
+    Respond(Respond),
     EditTo(String),
     EditSubject(String),
     EditBody(text_editor::Action),
@@ -251,7 +259,10 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             };
             // A reply opened while the original was still loading gets its quote now.
             if let Some(compose) = &mut app.compose
-                && compose.reply_to.as_ref() == Some(&id)
+                && compose
+                    .answers
+                    .as_ref()
+                    .is_some_and(|(_, original)| *original == id)
             {
                 compose.quote = html::plain(&spans);
             }
@@ -290,7 +301,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::NewMail => {
             app.compose.get_or_insert_with(|| Compose {
-                reply_to: None,
+                answers: None,
                 quote_header: String::new(),
                 quote: String::new(),
                 to: String::new(),
@@ -300,14 +311,21 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             });
             Task::none()
         }
-        Message::Reply => {
+        Message::Respond(how) => {
             if let Some(mail) = app.open_mail() {
+                let (to, prefix) = match how {
+                    Respond::Reply => (mail.sender().to_owned(), "RE"),
+                    Respond::ReplyAll => {
+                        (format!("{} en alle andere ontvangers", mail.sender()), "RE")
+                    }
+                    Respond::Forward => (String::new(), "FW"),
+                };
                 app.compose = Some(Compose {
-                    reply_to: Some(mail.id.clone()),
+                    answers: Some((how, mail.id.clone())),
                     quote_header: format!("Van: {} · {}", mail.sender(), mail.received()),
                     quote: html::plain(&app.body),
-                    to: mail.sender().to_owned(),
-                    subject: format!("RE: {}", mail.subject()),
+                    to,
+                    subject: format!("{prefix}: {}", mail.subject()),
                     body: text_editor::Content::new(),
                     sending: false,
                 });
@@ -338,20 +356,25 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             };
             let text = compose.body.text();
             type Job = Box<dyn FnOnce(&mut Outlook) -> browser::Result<()> + Send>;
-            let job: Job = match compose.reply_to.clone() {
-                Some(id) => Box::new(move |outlook| outlook.reply(&id, &text)),
-                None => {
-                    let to = match outlook::parse_recipients(&compose.to) {
-                        Ok(to) => to,
-                        Err(error) => {
-                            app.status = format!("Niet verzonden: {error}");
-                            return Task::none();
-                        }
-                    };
-                    let subject = compose.subject.clone();
-                    Box::new(move |outlook| outlook.send(&to, &subject, &text))
-                }
+            let answers = compose.answers.clone();
+            // Reply and reply-all go to the original's people; the rest needs typed recipients.
+            let to = match answers {
+                Some((Respond::Reply | Respond::ReplyAll, _)) => Vec::new(),
+                _ => match outlook::parse_recipients(&compose.to) {
+                    Ok(to) => to,
+                    Err(error) => {
+                        app.status = format!("Niet verzonden: {error}");
+                        return Task::none();
+                    }
+                },
             };
+            let subject = compose.subject.clone();
+            let job: Job = Box::new(move |outlook| match answers {
+                Some((Respond::Reply, id)) => outlook.reply(&id, &text, false),
+                Some((Respond::ReplyAll, id)) => outlook.reply(&id, &text, true),
+                Some((Respond::Forward, id)) => outlook.forward(&id, &to, &text),
+                None => outlook.send(&to, &subject, &text),
+            });
             let job = session.run(job);
             compose.sending = true;
             app.status = "Versturen…".into();
@@ -425,7 +448,9 @@ fn view(app: &App) -> Element<'_, Message> {
                 button("Openen in browser")
                     .style(button::secondary)
                     .on_press_maybe(app.body_html.as_ref().map(|_| Message::OpenInBrowser)),
-                button("Beantwoorden").on_press(Message::Reply),
+                button("Beantwoorden").on_press(Message::Respond(Respond::Reply)),
+                button("Allen beantwoorden").on_press(Message::Respond(Respond::ReplyAll)),
+                button("Doorsturen").on_press(Message::Respond(Respond::Forward)),
             ]
             .spacing(8),
             text(format!("{} · {}", mail.sender(), mail.received())).size(12),
@@ -544,7 +569,14 @@ fn open_externally(target: &std::ffi::OsStr) -> std::io::Result<()> {
 
 fn compose_view(compose: &Compose) -> Element<'_, Message> {
     let editable = !compose.sending;
-    let header: Element<'_, Message> = if compose.reply_to.is_some() {
+    let how = compose.answers.as_ref().map(|(how, _)| *how);
+    let to_input = text_input("Aan (meerdere met ; of ,)", &compose.to)
+        .on_input_maybe(editable.then_some(Message::EditTo));
+    let header: Element<'_, Message> = if how == Some(Respond::Forward) {
+        column![text(&compose.subject).size(20), to_input]
+            .spacing(6)
+            .into()
+    } else if how.is_some() {
         column![
             text(&compose.subject).size(20),
             text(format!("Aan: {}", compose.to)).size(12),
@@ -553,15 +585,14 @@ fn compose_view(compose: &Compose) -> Element<'_, Message> {
         .into()
     } else {
         column![
-            text_input("Aan (meerdere met ; of ,)", &compose.to)
-                .on_input_maybe(editable.then_some(Message::EditTo)),
+            to_input,
             text_input("Onderwerp", &compose.subject)
                 .on_input_maybe(editable.then_some(Message::EditSubject)),
         ]
         .spacing(6)
         .into()
     };
-    let quote: Element<'_, Message> = if compose.reply_to.is_some() {
+    let quote: Element<'_, Message> = if how.is_some() {
         column![
             rule::horizontal(1),
             text(&compose.quote_header).size(12),
