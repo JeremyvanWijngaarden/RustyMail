@@ -27,6 +27,8 @@ use style::{Colors, MONO, SANS, icon, icons, weight};
 use outlook::{Calendar, Event, EventDetail, Folder, Mail, MailBody, Outlook};
 
 const FOLDER_SIZE: usize = 50;
+/// Pixels from the list's end at which scrolling fetches the next page.
+const LOAD_MORE_WITHIN: f32 = 600.0;
 /// shortcut: longer PDFs show only their first pages; render on scroll if that bites.
 const PDF_PAGES: usize = 50;
 const UPDATE_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
@@ -186,6 +188,10 @@ struct App {
     expanded: HashSet<String>,
     folder: Option<String>,
     mails: Vec<Mail>,
+    /// The next page of the folder is being fetched.
+    loading_more: bool,
+    /// The folder has no messages beyond those in `mails`.
+    all_loaded: bool,
     open: Option<String>,
     body: Vec<html::Span>,
     /// The original HTML of the open message, for "Openen in browser".
@@ -306,6 +312,10 @@ enum Message {
     SelectFolder(String),
     ToggleFolder(String),
     Mails(String, Result<Vec<Mail>, String>),
+    /// The list was scrolled; true when its end is close.
+    ListScrolled(bool),
+    /// A further page of a folder, fetched after skipping the given number of messages.
+    MoreMails(String, usize, Result<Vec<Mail>, String>),
     Open(String),
     Body(String, Result<MailBody, String>),
     OpenLink(String),
@@ -665,12 +675,57 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             app.searching = None;
             app.search.clear();
             app.mails.clear();
+            app.loading_more = false;
+            app.all_loaded = false;
             app.open = None;
             let folder = id.clone();
             Task::perform(
-                session.run(move |outlook| outlook.messages(&folder, FOLDER_SIZE)),
+                session.run(move |outlook| outlook.messages(&folder, 0, FOLDER_SIZE)),
                 move |mails| Message::Mails(id.clone(), mails),
             )
+        }
+        Message::ListScrolled(near_end) => {
+            let (true, Some(session), Some(folder), None, false, false) = (
+                near_end,
+                &app.session,
+                &app.folder,
+                &app.searching,
+                app.loading_more,
+                app.all_loaded,
+            ) else {
+                return Task::none();
+            };
+            app.loading_more = true;
+            app.status = t!("status.loading_more").into();
+            let (id, folder, skip) = (folder.clone(), folder.clone(), app.mails.len());
+            Task::perform(
+                session.run(move |outlook| outlook.messages(&id, skip, FOLDER_SIZE)),
+                move |mails| Message::MoreMails(folder.clone(), skip, mails),
+            )
+        }
+        Message::MoreMails(folder, skip, mails) => {
+            // A folder switch since the request makes it stale; SelectFolder already reset the flags.
+            if app.folder.as_ref() != Some(&folder) || !app.loading_more {
+                return Task::none();
+            }
+            app.loading_more = false;
+            match mails {
+                Ok(mails) => {
+                    app.all_loaded = mails.len() < FOLDER_SIZE;
+                    // New mail shifts the offsets, so a page can repeat messages already shown.
+                    let fresh: Vec<_> = mails
+                        .into_iter()
+                        .filter(|mail| !app.mails.iter().any(|known| known.id == mail.id))
+                        .collect();
+                    if fresh.is_empty() && !app.all_loaded && app.mails.len() == skip {
+                        app.all_loaded = true; // nothing new at this offset: stop asking
+                    }
+                    app.mails.extend(fresh);
+                    app.status = format!("{} berichten", app.mails.len());
+                }
+                Err(error) => app.status = t!("status.error", error = error).into(),
+            }
+            Task::none()
         }
         Message::Tick => {
             let (Some(session), Some(folder), false) = (&app.session, &app.folder, app.refreshing)
@@ -681,7 +736,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             let (id, folder) = (folder.clone(), folder.clone());
             Task::perform(
                 session.run(move |outlook| {
-                    Ok((outlook.folders()?, outlook.messages(&id, FOLDER_SIZE)?))
+                    Ok((outlook.folders()?, outlook.messages(&id, 0, FOLDER_SIZE)?))
                 }),
                 move |result| Message::Refreshed(folder.clone(), result),
             )
@@ -697,7 +752,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                             .iter()
                             .filter(|mail| !app.mails.iter().any(|known| known.id == mail.id))
                             .count();
-                        app.mails = mails;
+                        app.mails = keep_older_pages(mails, &app.mails);
                         match new {
                             0 => {}
                             1 => app.status = t!("status.new_mail_one").into(),
@@ -714,6 +769,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 match mails {
                     Ok(mails) => {
                         app.status = format!("{} berichten", mails.len());
+                        app.all_loaded = mails.len() < FOLDER_SIZE;
                         app.mails = mails;
                     }
                     Err(error) => app.status = t!("status.error", error = error).into(),
@@ -1939,12 +1995,37 @@ fn list_view(app: &App, c: Colors) -> Element<'_, Message> {
             bottom: 8.0,
             left: 6.0
         }))
+        .on_scroll(|view| {
+            let left =
+                view.content_bounds().height - view.bounds().height - view.absolute_offset().y;
+            Message::ListScrolled(left < LOAD_MORE_WITHIN)
+        })
         .height(Length::Fill),
     ])
     .width(380)
     .height(Length::Fill)
     .style(style::pane(c.panel, c))
     .into()
+}
+
+/// A refresh fetches only the first page; the pages scrolled in below it stay, from the
+/// fresh page's oldest message on. Without that message among them the list is just the page.
+/// shortcut: mail deleted elsewhere below the first page stays listed until the folder is reopened.
+fn keep_older_pages(fresh: Vec<Mail>, known: &[Mail]) -> Vec<Mail> {
+    let Some(last) = fresh.last().filter(|_| fresh.len() == FOLDER_SIZE) else {
+        return fresh; // a short page is the whole folder
+    };
+    let Some(at) = known.iter().position(|mail| mail.id == last.id) else {
+        return fresh;
+    };
+    let older: Vec<Mail> = known[at + 1..]
+        .iter()
+        .filter(|mail| !fresh.iter().any(|new| new.id == mail.id))
+        .cloned()
+        .collect();
+    let mut mails = fresh;
+    mails.extend(older);
+    mails
 }
 
 fn mail_row(mail: &Mail, selected: bool, time: String, c: Colors) -> Element<'_, Message> {
@@ -2963,5 +3044,48 @@ mod i18n_tests {
             let file = entry.unwrap().file_name().into_string().unwrap();
             assert_eq!(keys(&file), english, "{file} differs from en.yml");
         }
+    }
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::*;
+
+    fn mails(ids: impl IntoIterator<Item = usize>) -> Vec<Mail> {
+        ids.into_iter()
+            .map(|id| serde_json::from_value(serde_json::json!({"Id": id.to_string()})).unwrap())
+            .collect()
+    }
+
+    fn ids(mails: &[Mail]) -> Vec<String> {
+        mails.iter().map(|mail| mail.id.clone()).collect()
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_pages_scrolled_in() {
+        // Mail 1000 arrives: the fresh page is 1000, 0..49; the list had 0..120.
+        let fresh = mails(std::iter::once(1000).chain(0..FOLDER_SIZE - 1));
+        let merged = keep_older_pages(fresh, &mails(0..120));
+        assert_eq!(
+            ids(&merged),
+            ids(&mails(std::iter::once(1000).chain(0..120)))
+        );
+    }
+
+    #[test]
+    fn a_short_page_is_the_whole_folder() {
+        assert_eq!(
+            ids(&keep_older_pages(mails(0..10), &mails(0..120))),
+            ids(&mails(0..10))
+        );
+    }
+
+    #[test]
+    fn an_unknown_page_end_replaces_the_list() {
+        let fresh = mails(500..500 + FOLDER_SIZE);
+        assert_eq!(
+            ids(&keep_older_pages(fresh, &mails(0..120))),
+            ids(&mails(500..500 + FOLDER_SIZE))
+        );
     }
 }

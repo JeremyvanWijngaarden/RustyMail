@@ -2,6 +2,7 @@ _version: 1
 status.connecting: "Connecting to Outlook… (a browser window only appears if you need to sign in)"
 status.loading_folders: "Loading folders…"
 status.loading_messages: "Loading messages…"
+status.loading_more: "Loading more messages…"
 status.loading: "Loading…"
 status.failed: "Failed: %{error}"
 status.error: "Error: %{error}"

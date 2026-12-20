@@ -686,9 +686,10 @@ impl Outlook {
         Ok(())
     }
 
-    pub fn messages(&mut self, folder_id: &str, count: usize) -> Result<Vec<Mail>> {
+    /// The folder's messages newest first, `skip` of them left out: page by page while scrolling.
+    pub fn messages(&mut self, folder_id: &str, skip: usize, count: usize) -> Result<Vec<Mail>> {
         let url = format!(
-            "{API}/mailfolders/{}/messages?$top={count}&$select={LIST_FIELDS}&$orderby=ReceivedDateTime%20desc",
+            "{API}/mailfolders/{}/messages?$top={count}&$skip={skip}&$select={LIST_FIELDS}&$orderby=ReceivedDateTime%20desc",
             encode(folder_id)
         );
         Ok(

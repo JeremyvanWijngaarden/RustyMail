@@ -2,6 +2,7 @@ _version: 1
 status.connecting: "Verbinden met Outlook… (een browservenster verschijnt alleen als je moet inloggen)"
 status.loading_folders: "Mappen laden…"
 status.loading_messages: "Berichten laden…"
+status.loading_more: "Meer berichten laden…"
 status.loading: "Laden…"
 status.failed: "Niet gelukt: %{error}"
 status.error: "Fout: %{error}"
