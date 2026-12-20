@@ -73,7 +73,34 @@ pub fn install() -> Result<()> {
     write(
         &data.join(format!("applications/{APP_ID}.desktop")),
         desktop_entry(&exe).as_bytes(),
-    )
+    )?;
+    refresh_desktop_caches(&data);
+    Ok(())
+}
+
+/// A stale `icon-theme.cache` hides an icon added to a subfolder, so the menu showed none.
+/// Rebuilds the caches as Rusty Teams does; each tool is optional and skipped when missing.
+fn refresh_desktop_caches(data: &Path) {
+    let run = |program: &str, arguments: &[&std::ffi::OsStr]| {
+        let _ = std::process::Command::new(program)
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    };
+    run(
+        "update-desktop-database",
+        &[data.join("applications").as_os_str()],
+    );
+    run(
+        "gtk-update-icon-cache",
+        &[
+            "-f".as_ref(),
+            "-t".as_ref(),
+            data.join("icons/hicolor").as_os_str(),
+        ],
+    );
 }
 
 /// Writes next to the binary, then renames over it: a running copy keeps its old file.
