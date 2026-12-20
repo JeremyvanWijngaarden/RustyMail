@@ -119,6 +119,10 @@ pub struct Draft {
     show_as: usize,
     calendar: usize,
     pub saving: bool,
+    /// When editing: the event's id and the form as it was opened, so only changes are sent.
+    pub editing: Option<(String, NewEvent)>,
+    /// Editing one of a series: its pattern can't be changed here.
+    recurring: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -162,7 +166,43 @@ impl Draft {
             show_as: 0,
             calendar: 0,
             saving: false,
+            editing: None,
+            recurring: false,
         }
+    }
+
+    /// The form filled in from an event you organize; `None` when its times don't fit it,
+    /// like a meeting past midnight.
+    pub fn from_event(
+        event: &Event,
+        detail: &outlook::EventDetail,
+        calendars: &[Calendar],
+    ) -> Option<Self> {
+        let (start, end) = (
+            event.starts_at()?.naive_local(),
+            event.ends_at()?.naive_local(),
+        );
+        let minutes = |at: NaiveDateTime| at.hour() * 60 + at.minute();
+        let mut draft = Draft::new(start.date(), minutes(start), minutes(end), false);
+        draft.title = event.title().to_owned();
+        draft.all_day = event.is_all_day;
+        draft.teams = detail.join_url.is_some();
+        draft.location = event.location().to_owned();
+        draft.attendees.chips = detail.addresses.clone();
+        draft.description = text_editor::Content::with_text(&crate::html::plain(&detail.note));
+        let reminder = event
+            .is_reminder_on
+            .then_some(event.reminder_minutes_before_start);
+        draft.reminder = REMINDERS.iter().position(|&r| r == reminder).unwrap_or(0);
+        draft.show_as = SHOW_AS
+            .iter()
+            .position(|&kind| kind == event.show_as)
+            .unwrap_or(0);
+        draft.calendar = event.calendar;
+        draft.recurring = event.recurring();
+        let before = draft.to_event(calendars).ok()?;
+        draft.editing = Some((event.id.clone(), before));
+        Some(draft)
     }
 
     pub fn edit(&mut self, edit: Edit) {
@@ -1393,13 +1433,17 @@ pub fn dialog<'a>(app: &'a App, draft: &'a Draft, c: Colors) -> Element<'a, Mess
     .padding([5, 10])
     .style(style::outline_button(c))
     .on_press_maybe(
-        (app.calendars.len() > 1)
+        (app.calendars.len() > 1 && draft.editing.is_none())
             .then(|| Message::Draft(Edit::Calendar((draft.calendar + 1) % app.calendars.len()))),
     );
     let header = row![
-        text(t!("event.new_title"))
-            .size(15)
-            .font(weight(SANS, font::Weight::Bold)),
+        text(if draft.editing.is_some() {
+            t!("event.edit_title")
+        } else {
+            t!("event.new_title")
+        })
+        .size(15)
+        .font(weight(SANS, font::Weight::Bold)),
         calendar_button,
         space::horizontal(),
         icon_button(
@@ -1469,7 +1513,7 @@ pub fn dialog<'a>(app: &'a App, draft: &'a Draft, c: Colors) -> Element<'a, Mess
             .height(38)
             .padding([0, 10])
             .style(style::outline_button(c))
-            .on_press(Message::Draft(Edit::NextRepeat)),
+            .on_press_maybe((!draft.recurring).then_some(Message::Draft(Edit::NextRepeat))),
             row![
                 switch(draft.all_day, Edit::AllDay, c),
                 text(t!("event.all_day")),
@@ -1597,7 +1641,9 @@ pub fn dialog<'a>(app: &'a App, draft: &'a Draft, c: Colors) -> Element<'a, Mess
         "Tentative" => (t!("event.show_tentative"), c.events[1].0),
         _ => (t!("event.show_free"), c.line),
     };
-    let send = if draft.attendees.chips.is_empty() && draft.attendees.typing.trim().is_empty() {
+    let send = if draft.editing.is_some()
+        || draft.attendees.chips.is_empty() && draft.attendees.typing.trim().is_empty()
+    {
         t!("event.save")
     } else {
         t!("event.send")
@@ -1771,14 +1817,23 @@ pub fn details<'a>(app: &'a App, c: Colors) -> Element<'a, Message> {
             c,
         )
     };
+    let edit = (event.is_organizer && !event.is_cancelled).then(|| {
+        icon_button(
+            icons::PEN,
+            t!("calendar.edit"),
+            detail.is_some().then_some(Message::EditEvent),
+            c,
+        )
+    });
     let mut parts: Vec<Element<'_, Message>> = vec![
         row![
             container(text(calendar).size(11).font(MONO).color(foreground))
                 .padding([3, 8])
                 .style(style::rounded(background, 6.0)),
             space::horizontal(),
-            delete,
         ]
+        .push(edit)
+        .push(delete)
         .align_y(Alignment::Center)
         .into(),
     ];
