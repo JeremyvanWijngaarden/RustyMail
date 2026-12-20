@@ -5,7 +5,7 @@
 
 # RustyMail
 
-> The banner shows the planned design. Calendar, People, Tasks, the Focused/Other tabs, quick reply and multiple accounts are on the [roadmap](#roadmap) and not in the app yet.
+> The banner shows the planned design. People, Tasks, the Focused/Other tabs, quick reply and multiple accounts are on the [roadmap](#roadmap) and not in the app yet.
 
 A fast, native Outlook client for Linux, written in Rust with [iced](https://iced.rs).
 
@@ -19,6 +19,8 @@ RustyMail uses your normal Outlook Web sign-in, so it works with work and school
 - Attachments, including a built-in PDF viewer
 - New mail, reply, reply all and forward
 - Archive, delete and flag
+- Calendar: day, work week and week views of all your calendars, with a small month to jump around
+- Meeting details with attendees, a join button for Teams meetings, and accept, maybe or decline
 - Checks for new mail every minute
 - Light and dark theme, following your system
 - Installs itself into your menu and updates itself from GitHub releases, with no root needed
@@ -27,7 +29,8 @@ RustyMail uses your normal Outlook Web sign-in, so it works with work and school
 
 Coming next:
 
-- Calendar
+- Creating and editing events in the app (New event opens Outlook in your browser for now)
+- Month view in the calendar
 - People (contacts)
 - Tasks
 - Focused and Other inbox tabs

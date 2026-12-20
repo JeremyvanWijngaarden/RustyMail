@@ -1,4 +1,5 @@
 mod browser;
+mod calendar;
 mod html;
 mod outlook;
 mod style;
@@ -23,7 +24,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 
 use style::{Colors, MONO, SANS, icon, icons, weight};
 
-use outlook::{Folder, Mail, MailBody, Outlook};
+use outlook::{Calendar, Event, EventDetail, Folder, Mail, MailBody, Outlook};
 
 const FOLDER_SIZE: usize = 50;
 /// shortcut: longer PDFs show only their first pages; render on scroll if that bites.
@@ -199,6 +200,21 @@ struct App {
     attachments: Vec<outlook::Attachment>,
     /// A PDF attachment shown in place of the message body.
     pdf: Option<Pdf>,
+    /// The rail shows the calendar instead of mail.
+    calendar: bool,
+    /// The day the calendar is on; the grid shows it or its week.
+    day: chrono::NaiveDate,
+    range: calendar::Range,
+    /// First day of the month the small calendar shows.
+    month: chrono::NaiveDate,
+    calendars: Vec<Calendar>,
+    /// Indexes into `calendars` the user switched off.
+    hidden_calendars: HashSet<usize>,
+    /// Monday of the week `events` holds, once asked for.
+    week: Option<chrono::NaiveDate>,
+    events: Vec<Event>,
+    event: Option<String>,
+    event_detail: Option<(String, EventDetail)>,
 }
 
 struct Pdf {
@@ -213,6 +229,12 @@ struct Pdf {
 impl App {
     fn colors(&self) -> Colors {
         if self.dark { style::DARK } else { style::LIGHT }
+    }
+
+    fn open_event(&self) -> Option<&Event> {
+        self.events
+            .iter()
+            .find(|event| Some(&event.id) == self.event.as_ref())
     }
 
     fn open_mail(&self) -> Option<&Mail> {
@@ -303,6 +325,24 @@ enum Message {
     Send,
     Sent(Result<(), String>),
     Discard,
+    /// The rail: `true` for the calendar, `false` for mail.
+    ShowCalendar(bool),
+    Calendars(Result<Vec<Calendar>, String>),
+    /// Puts the calendar on this day, and its week.
+    GoTo(chrono::NaiveDate),
+    ShowMonth(chrono::NaiveDate),
+    ShowRange(calendar::Range),
+    ToggleCalendar(usize),
+    Events(chrono::NaiveDate, Result<Vec<Event>, String>),
+    OpenEvent(String),
+    EventDetail(String, Result<EventDetail, String>),
+    /// Answers the open invitation: `accept`, `tentativelyaccept` or `decline`.
+    Answer(&'static str),
+    Answered {
+        event: String,
+        action: &'static str,
+        done: Result<(), String>,
+    },
 }
 
 fn boot() -> (App, Task<Message>) {
@@ -314,6 +354,8 @@ fn boot() -> (App, Task<Message>) {
             _ => Offer::Nothing,
         },
         status: t!("status.connecting").into(),
+        day: chrono::Local::now().date_naive(),
+        month: outlook::first_of_month(chrono::Local::now().date_naive()),
         ..App::default()
     };
     let connect = background(|| {
@@ -434,6 +476,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if query.is_empty() {
                 return update(app, Message::ClearSearch);
             }
+            app.calendar = false;
             app.status = t!("status.searching").into();
             app.searching = Some(query.clone());
             app.mails.clear();
@@ -964,6 +1007,128 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             app.status = t!("status.mark_read_failed", error = error).into();
             Task::none()
         }
+        Message::ShowCalendar(calendar) => {
+            app.calendar = calendar;
+            if !calendar {
+                return Task::none();
+            }
+            let scroll = iced::widget::operation::scroll_to(
+                calendar::GRID,
+                iced::widget::operation::AbsoluteOffset {
+                    x: None,
+                    y: Some(calendar::OPENS_AT),
+                },
+            );
+            let Some(session) = &app.session else {
+                return scroll;
+            };
+            if app.calendars.is_empty() {
+                app.status = t!("status.loading_calendar").into();
+                let calendars = session.run(|outlook| outlook.calendars());
+                return Task::batch([scroll, Task::perform(calendars, Message::Calendars)]);
+            }
+            match app.week {
+                None => Task::batch([scroll, load_week(app)]),
+                Some(_) => scroll,
+            }
+        }
+        Message::Calendars(found) => match found {
+            Ok(calendars) => {
+                app.calendars = calendars;
+                load_week(app)
+            }
+            Err(error) => {
+                app.status = t!("status.error", error = error).into();
+                Task::none()
+            }
+        },
+        Message::GoTo(day) => {
+            app.day = day;
+            app.month = outlook::first_of_month(day);
+            if app.week.is_some() && app.week != Some(outlook::monday_of(day)) {
+                load_week(app)
+            } else {
+                Task::none()
+            }
+        }
+        Message::ShowMonth(month) => {
+            app.month = month;
+            Task::none()
+        }
+        Message::ShowRange(range) => {
+            app.range = range;
+            Task::none()
+        }
+        Message::ToggleCalendar(index) => {
+            if !app.hidden_calendars.remove(&index) {
+                app.hidden_calendars.insert(index);
+            }
+            Task::none()
+        }
+        Message::Events(monday, events) => {
+            if app.week == Some(monday) {
+                match events {
+                    Ok(events) => {
+                        app.status = t!("status.events", count = events.len()).into();
+                        app.events = events;
+                    }
+                    Err(error) => app.status = t!("status.error", error = error).into(),
+                }
+            }
+            Task::none()
+        }
+        Message::OpenEvent(id) => {
+            app.event = Some(id.clone());
+            let Some(session) = &app.session else {
+                return Task::none();
+            };
+            let event = id.clone();
+            Task::perform(
+                session.run(move |outlook| outlook.event_detail(&event)),
+                move |detail| Message::EventDetail(id.clone(), detail),
+            )
+        }
+        Message::EventDetail(id, detail) => {
+            match detail {
+                Ok(detail) => app.event_detail = Some((id, detail)),
+                Err(error) => app.status = t!("status.error", error = error).into(),
+            }
+            Task::none()
+        }
+        Message::Answer(action) => {
+            let (Some(session), Some(event)) = (&app.session, app.event.clone()) else {
+                return Task::none();
+            };
+            let id = event.clone();
+            Task::perform(
+                session.run(move |outlook| outlook.respond(&id, action)),
+                move |done| Message::Answered {
+                    event: event.clone(),
+                    action,
+                    done,
+                },
+            )
+        }
+        Message::Answered {
+            event,
+            action,
+            done,
+        } => {
+            match done {
+                Ok(()) => {
+                    let response = match action {
+                        "accept" => "Accepted",
+                        "decline" => "Declined",
+                        _ => "TentativelyAccepted",
+                    };
+                    if let Some(found) = app.events.iter_mut().find(|found| found.id == event) {
+                        found.set_response(response);
+                    }
+                }
+                Err(error) => app.status = t!("status.respond_failed", error = error).into(),
+            }
+            Task::none()
+        }
     }
 }
 
@@ -1035,35 +1200,116 @@ fn view(app: &App) -> Element<'_, Message> {
             Some(pdf) if pdf.mail == mail.id => pdf_view(pdf, c),
             _ => reading_view(app, mail, c),
         },
-        (None, None) => container(
-            column![
-                icon(icons::MAIL, 32.0, c.muted),
-                text(t!("reading.pick")).color(c.muted)
-            ]
-            .spacing(10)
-            .align_x(Alignment::Center),
-        )
-        .center(Length::Fill)
-        .into(),
+        (None, None) => empty_pane(icons::MAIL, t!("reading.pick"), c),
     };
 
-    let content = column![
-        header,
-        line(),
-        offer_view(&app.offer, c),
+    let panes = if app.calendar {
+        row![
+            calendar::sidebar(app, c),
+            vline(),
+            calendar::grid(app, c),
+            vline(),
+            calendar::details(app, c),
+        ]
+    } else {
         row![
             sidebar_view(app, c),
             vline(),
             list_view(app, c),
             vline(),
-            container(reading)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(style::pane(c.panel, c)),
+            pane_fill(reading, c),
         ]
-        .height(Length::Fill),
+    };
+    let content = column![
+        header,
+        line(),
+        offer_view(&app.offer, c),
+        row![rail_view(app, c), vline(), panes.height(Length::Fill)].height(Length::Fill),
     ];
     stack![content, resize_edges()].into()
+}
+
+fn pane_fill<'a>(content: Element<'a, Message>, c: Colors) -> Element<'a, Message> {
+    container(content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(style::pane(c.panel, c))
+        .into()
+}
+
+fn empty_pane<'a>(paths: &'static str, hint: Cow<'a, str>, c: Colors) -> Element<'a, Message> {
+    container(
+        column![icon(paths, 32.0, c.muted), text(hint).color(c.muted)]
+            .spacing(10)
+            .align_x(Alignment::Center),
+    )
+    .center(Length::Fill)
+    .into()
+}
+
+/// The rail from the design: 48×52 tiles, the icon over its name, the unread count top right.
+fn rail_view(app: &App, c: Colors) -> Element<'_, Message> {
+    let unread = app
+        .folders
+        .first()
+        .map_or(0, |inbox| inbox.unread_item_count);
+    let item = |paths: &'static str, label: Cow<'static, str>, calendar: bool, badge: u32| {
+        let chosen = app.calendar == calendar;
+        let tint = if chosen { c.accent } else { c.muted };
+        let tile = button(
+            container(
+                column![
+                    icon(paths, 20.0, tint),
+                    text(label)
+                        .size(10)
+                        .font(weight(SANS, font::Weight::Medium))
+                        .color(tint),
+                ]
+                .spacing(3)
+                .align_x(Alignment::Center),
+            )
+            .center(Length::Fill),
+        )
+        .width(48)
+        .height(52)
+        .padding(0)
+        .style(style::rail_button(c, chosen))
+        .on_press(Message::ShowCalendar(calendar));
+        if badge == 0 {
+            return Element::from(tile);
+        }
+        let count = container(
+            text(badge.min(99).to_string())
+                .size(10)
+                .font(weight(SANS, font::Weight::Bold))
+                .color(c.on_accent),
+        )
+        .center_y(16)
+        .padding([0, 5])
+        .style(style::rounded(c.accent, 8.0));
+        stack![
+            tile,
+            container(count)
+                .align_right(48)
+                .height(52)
+                .padding(Padding::ZERO.top(2.0)),
+        ]
+        .into()
+    };
+    container(
+        column![
+            item(icons::MAIL, t!("rail.mail"), false, unread),
+            item(icons::CALENDAR, t!("rail.calendar"), true, 0),
+        ]
+        .spacing(4)
+        .width(Length::Fill)
+        .align_x(Alignment::Center),
+    )
+    .width(56)
+    .height(Length::Fill)
+    .padding([10, 0])
+    .style(style::pane(c.panel2, c))
+    .into()
 }
 
 /// The search field from the design: Ctrl+K jumps here, Enter searches, × or Esc goes back.
@@ -2186,6 +2432,23 @@ fn compose_view(compose: &Compose, c: Colors) -> Element<'_, Message> {
         .center_y(64),
     ]
     .into()
+}
+
+/// Loads the week of the calendar's day from every calendar.
+fn load_week(app: &mut App) -> Task<Message> {
+    let Some(session) = app.session.clone() else {
+        return Task::none();
+    };
+    let monday = outlook::monday_of(app.day);
+    app.week = Some(monday);
+    app.events.clear();
+    app.event = None;
+    app.status = t!("status.loading_calendar").into();
+    let calendars = app.calendars.clone();
+    Task::perform(
+        session.run(move |outlook| outlook.week(&calendars, monday)),
+        move |events| Message::Events(monday, events),
+    )
 }
 
 fn subscription(app: &App) -> Subscription<Message> {
