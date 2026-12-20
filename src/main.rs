@@ -8,8 +8,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use iced::widget::{
-    button, column, container, mouse_area, rich_text, row, rule, scrollable, space, span, stack,
-    text, text_editor, text_input, tooltip,
+    button, column, container, image, mouse_area, rich_text, row, rule, scrollable, space, span,
+    stack, text, text_editor, text_input, tooltip,
 };
 use iced::window::{self, Direction};
 use iced::{Alignment, Element, Font, Length, Padding, Subscription, Task, font};
@@ -19,6 +19,8 @@ use style::{Colors, MONO, SANS, icon, icons, weight};
 use outlook::{Folder, Mail, MailBody, Outlook};
 
 const FOLDER_SIZE: usize = 50;
+/// shortcut: longer PDFs show only their first pages; render on scroll if that bites.
+const PDF_PAGES: usize = 50;
 const UPDATE_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 const SEARCH_FIELD: &str = "search";
 /// shortcut: polls; Outlook Web's own push channel would be instant but is undocumented.
@@ -186,6 +188,19 @@ struct App {
     body: Vec<html::Span>,
     /// The original HTML of the open message, for "Openen in browser".
     body_html: Option<String>,
+    /// The open message's attachments.
+    attachments: Vec<outlook::Attachment>,
+    /// A PDF attachment shown in place of the message body.
+    pdf: Option<Pdf>,
+}
+
+struct Pdf {
+    /// The message it belongs to; the viewer closes when another one opens.
+    mail: String,
+    attachment: String,
+    name: String,
+    file: std::path::PathBuf,
+    pages: Vec<image::Handle>,
 }
 
 impl App {
@@ -250,6 +265,21 @@ enum Message {
     Tick,
     Refreshed(String, Result<(Vec<Folder>, Vec<Mail>), String>),
     OpenInBrowser,
+    /// Downloads an attachment of the open message, then opens it or saves it in Downloads.
+    Attachment {
+        id: String,
+        save: bool,
+    },
+    AttachmentDone(Result<String, String>),
+    PdfRendered {
+        mail: String,
+        attachment: String,
+        name: String,
+        /// `None`: pdftoppm is missing, so the PDF opened in the default app instead.
+        rendered: Result<Option<(std::path::PathBuf, Vec<std::path::PathBuf>)>, String>,
+    },
+    ClosePdf,
+    OpenPdfExternally,
     MarkedRead {
         folder: String,
         mail: String,
@@ -606,6 +636,8 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             app.body = plain_spans("Laden…");
             app.body_html = None;
             app.body_to.clear();
+            app.attachments.clear();
+            app.pdf = None;
             let Some(mail) = app.open_mail() else {
                 return Task::none();
             };
@@ -634,12 +666,17 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             );
             Task::batch([body, mark])
         }
-        Message::Body(id, body) => {
+        Message::Body(id, mut body) => {
+            let attachments = body
+                .as_mut()
+                .map(|body| std::mem::take(&mut body.attachments))
+                .unwrap_or_default();
             let (spans, original, to) = match body {
                 Ok(MailBody {
                     html: true,
                     content,
                     to,
+                    ..
                 }) => (html::render(&content), Some(content), to),
                 Ok(MailBody { content, to, .. }) => (plain_spans(&content), None, to),
                 Err(error) => (plain_spans(&format!("Fout: {error}")), None, Vec::new()),
@@ -657,6 +694,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 app.body = spans;
                 app.body_html = original;
                 app.body_to = to;
+                app.attachments = attachments;
             }
             Task::none()
         }
@@ -672,6 +710,94 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             {
                 app.status = format!("Kon niet openen in browser: {error}");
             }
+            Task::none()
+        }
+        Message::Attachment { id, save } => {
+            let (Some(session), Some(mail), Some(attachment)) = (
+                &app.session,
+                app.open.clone(),
+                app.attachments
+                    .iter()
+                    .find(|attachment| attachment.id == id),
+            ) else {
+                return Task::none();
+            };
+            let name = attachment.name.clone();
+            app.status = format!("{name} downloaden…");
+            if !save && name.to_lowercase().ends_with(".pdf") {
+                let (attachment, download) = (id.clone(), mail.clone());
+                let bytes = session.run(move |outlook| outlook.attachment_bytes(&download, &id));
+                let file_name = name.clone();
+                return Task::perform(
+                    async move {
+                        let bytes = bytes.await?;
+                        background(move || {
+                            render_pdf(&file_name, &bytes).map_err(|e| e.to_string())
+                        })
+                        .await
+                    },
+                    move |rendered| Message::PdfRendered {
+                        mail: mail.clone(),
+                        attachment: attachment.clone(),
+                        name: name.clone(),
+                        rendered,
+                    },
+                );
+            }
+            Task::perform(
+                session.run(move |outlook| {
+                    let bytes = outlook.attachment_bytes(&mail, &id)?;
+                    Ok(if save {
+                        let path = save_download(&name, &bytes)?;
+                        format!("Opgeslagen in {}", path.display())
+                    } else {
+                        open_file(&name, &bytes)?;
+                        format!("{name} geopend")
+                    })
+                }),
+                Message::AttachmentDone,
+            )
+        }
+        Message::PdfRendered {
+            mail,
+            attachment,
+            name,
+            rendered,
+        } => {
+            match rendered {
+                Ok(Some((file, pages))) if app.open.as_ref() == Some(&mail) => {
+                    app.status = format!("{name}: {} pagina's", pages.len());
+                    app.pdf = Some(Pdf {
+                        mail,
+                        attachment,
+                        name,
+                        file,
+                        pages: pages.into_iter().map(image::Handle::from_path).collect(),
+                    });
+                }
+                Ok(Some(_)) => {} // the user moved on to another message
+                Ok(None) => {
+                    app.status =
+                        format!("{name} geopend (installeer poppler-utils om PDF's hier te tonen)")
+                }
+                Err(error) => app.status = format!("Fout bij bijlage: {error}"),
+            }
+            Task::none()
+        }
+        Message::ClosePdf => {
+            app.pdf = None;
+            Task::none()
+        }
+        Message::OpenPdfExternally => {
+            if let Some(pdf) = &app.pdf
+                && let Err(error) = open_externally(pdf.file.as_os_str())
+            {
+                app.status = format!("Kon PDF niet openen: {error}");
+            }
+            Task::none()
+        }
+        Message::AttachmentDone(result) => {
+            app.status = result.unwrap_or_else(|error| format!("Fout bij bijlage: {error}"));
             Task::none()
         }
         Message::MarkedRead {
@@ -893,7 +1019,10 @@ fn view(app: &App) -> Element<'_, Message> {
 
     let reading: Element<'_, Message> = match (&app.compose, app.open_mail()) {
         (Some(compose), _) => compose_view(compose, c),
-        (None, Some(mail)) => reading_view(app, mail, c),
+        (None, Some(mail)) => match &app.pdf {
+            Some(pdf) if pdf.mail == mail.id => pdf_view(pdf, c),
+            _ => reading_view(app, mail, c),
+        },
         (None, None) => container(
             column![
                 icon(icons::MAIL, 32.0, c.muted),
@@ -1435,6 +1564,49 @@ fn reading_view<'a>(app: &'a App, mail: &'a Mail, c: Colors) -> Element<'a, Mess
     .spacing(12)
     .align_y(Alignment::Center);
 
+    let attachments = row(app.attachments.iter().map(|attachment| {
+        let open = button(
+            row![
+                icon(icons::ATTACHMENT, 15.0, c.text),
+                text(&attachment.name)
+                    .size(12.5)
+                    .font(weight(SANS, font::Weight::Medium))
+                    .wrapping(text::Wrapping::None),
+                text(attachment.size_label())
+                    .size(11)
+                    .font(MONO)
+                    .color(c.muted),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .height(Length::Fill),
+        )
+        .height(30)
+        .padding([0, 10])
+        .style(style::outline_button(c))
+        .on_press(Message::Attachment {
+            id: attachment.id.clone(),
+            save: false,
+        });
+        row![
+            open,
+            icon_button(
+                icons::DOWNLOAD,
+                "Opslaan in Downloads",
+                Some(Message::Attachment {
+                    id: attachment.id.clone(),
+                    save: true,
+                }),
+                c
+            ),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center)
+        .into()
+    }))
+    .spacing(10)
+    .wrap();
+
     column![
         container(toolbar).height(52).padding([0, 16]).center_y(52),
         rule::horizontal(1).style(style::line(c)),
@@ -1444,6 +1616,7 @@ fn reading_view<'a>(app: &'a App, mail: &'a Mail, c: Colors) -> Element<'a, Mess
                     .size(22)
                     .font(weight(SANS, font::Weight::Bold)),
                 sender,
+                attachments,
                 body_view(&app.body),
             ]
             .spacing(18)
@@ -1451,6 +1624,52 @@ fn reading_view<'a>(app: &'a App, mail: &'a Mail, c: Colors) -> Element<'a, Mess
             .max_width(820)
         )
         .height(Length::Fill),
+    ]
+    .into()
+}
+
+fn pdf_view(pdf: &Pdf, c: Colors) -> Element<'_, Message> {
+    let toolbar = row![
+        icon_button(
+            icons::CLOSE,
+            "Terug naar het bericht",
+            Some(Message::ClosePdf),
+            c
+        ),
+        text(&pdf.name)
+            .font(weight(SANS, font::Weight::Semibold))
+            .wrapping(text::Wrapping::None),
+        space::horizontal(),
+        outline_button(
+            icons::DOWNLOAD,
+            "Opslaan",
+            Some(Message::Attachment {
+                id: pdf.attachment.clone(),
+                save: true,
+            }),
+            c
+        ),
+        outline_button(
+            icons::EXTERNAL,
+            "Openen in app",
+            Some(Message::OpenPdfExternally),
+            c
+        ),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    let pages = column(
+        pdf.pages
+            .iter()
+            .map(|page| image(page.clone()).width(Length::Fill).into()),
+    )
+    .spacing(12)
+    .padding([20, 32])
+    .max_width(900);
+    column![
+        container(toolbar).height(52).padding([0, 16]).center_y(52),
+        rule::horizontal(1).style(style::line(c)),
+        scrollable(container(pages).center_x(Length::Fill)).height(Length::Fill),
     ]
     .into()
 }
@@ -1558,29 +1777,146 @@ fn open_link(url: &str) -> std::io::Result<()> {
     open_externally(std::ffi::OsStr::new(url))
 }
 
-/// Writes the mail's HTML to a private file and opens it in the default browser.
-/// Scripts stay off; remote images do load there, as in Outlook Web.
-fn open_html(html: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("rustymail");
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
+/// A fresh directory only this user can read, for files handed to other apps.
+fn private_dir() -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let path = dir.join(format!("mail-{stamp}.html"));
-    let mut file = std::fs::OpenOptions::new()
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("rustymail")
+        .join(stamp.to_string());
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    Ok(dir)
+}
+
+fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&path)?;
+        .open(path)
+}
+
+/// Writes an attachment to a private file under its own name and opens it in the default app.
+fn open_file(name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = private_dir()?.join(safe_file_name(name));
+    create_private(&path)?.write_all(bytes)?;
+    open_externally(path.as_os_str())
+}
+
+/// Renders a PDF to page images with poppler's pdftoppm; the PDF itself stays next to them
+/// for "Openen in app". `None`: pdftoppm is missing, so it opened in the default app instead.
+type Rendered = (std::path::PathBuf, Vec<std::path::PathBuf>);
+fn render_pdf(name: &str, bytes: &[u8]) -> std::io::Result<Option<Rendered>> {
+    use std::io::Write;
+    let dir = private_dir()?;
+    let pdf = dir.join(safe_file_name(name));
+    create_private(&pdf)?.write_all(bytes)?;
+    let output = match std::process::Command::new("pdftoppm")
+        .args(["-png", "-r", "110", "-l", &PDF_PAGES.to_string()])
+        .arg(&pdf)
+        .arg(dir.join("page"))
+        .output()
+    {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            open_externally(pdf.as_os_str())?;
+            return Ok(None);
+        }
+        output => output?,
+    };
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(std::io::Error::other(format!("pdftoppm: {error}")));
+    }
+    let mut pages: Vec<_> = std::fs::read_dir(&dir)?
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path != &pdf && path.extension().is_some_and(|ext| ext == "png"))
+        .collect();
+    pages.sort(); // pdftoppm pads page numbers to one width, so names sort in page order
+    Ok(Some((pdf, pages)))
+}
+
+/// Saves into the user's Downloads folder, numbering the name as browsers do when it is taken.
+fn save_download(name: &str, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    let dir = std::process::Command::new("xdg-user-dir")
+        .arg("DOWNLOAD")
+        .output()
+        .ok()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join("Downloads"))
+        })
+        .ok_or_else(|| std::io::Error::other("geen Downloads-map gevonden"))?;
+    std::fs::create_dir_all(&dir)?;
+    let name = safe_file_name(name);
+    for copy in 0..1000 {
+        let path = dir.join(numbered(&name, copy));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::other("te veel bestanden met deze naam"))
+}
+
+/// The sender picks the name: keep it to one plain file name inside the target folder.
+fn safe_file_name(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    // No hidden files, and no "." or "..".
+    let name = name.trim().trim_start_matches('.');
+    if name.is_empty() {
+        "bijlage".into()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// "rapport.pdf" → "rapport (2).pdf" for copy 2; copy 0 keeps the name.
+fn numbered(name: &str, copy: usize) -> String {
+    if copy == 0 {
+        return name.to_owned();
+    }
+    match name.rfind('.').filter(|&dot| dot > 0) {
+        Some(dot) => format!("{} ({copy}){}", &name[..dot], &name[dot..]),
+        None => format!("{name} ({copy})"),
+    }
+}
+
+/// Writes the mail's HTML to a private file and opens it in the default browser.
+/// Scripts stay off; remote images do load there, as in Outlook Web.
+fn open_html(html: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = private_dir()?.join("mail.html");
+    let mut file = create_private(&path)?;
     file.write_all(
         b"<!DOCTYPE html><meta charset=\"utf-8\">\
           <meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'; object-src 'none'\">",
@@ -1930,5 +2266,28 @@ mod folder_tests {
         );
         // An open folder inside a collapsed one stays hidden.
         assert_eq!(shown(&["project"]), ["inbox", "archief"]);
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::{numbered, safe_file_name};
+
+    #[test]
+    fn sender_chosen_names_stay_inside_the_folder() {
+        assert_eq!(safe_file_name("rapport.pdf"), "rapport.pdf");
+        assert_eq!(safe_file_name("../../.bashrc"), "_.._.bashrc");
+        assert_eq!(safe_file_name(".bashrc"), "bashrc");
+        assert_eq!(safe_file_name(".."), "bijlage");
+        assert_eq!(safe_file_name("  "), "bijlage");
+        assert_eq!(safe_file_name("a\\b\nc"), "a_b_c");
+    }
+
+    #[test]
+    fn taken_names_get_a_number_before_the_extension() {
+        assert_eq!(numbered("rapport.pdf", 0), "rapport.pdf");
+        assert_eq!(numbered("rapport.pdf", 2), "rapport (2).pdf");
+        assert_eq!(numbered("archief.tar.gz", 1), "archief.tar (1).gz");
+        assert_eq!(numbered("LEESMIJ", 1), "LEESMIJ (1)");
     }
 }
