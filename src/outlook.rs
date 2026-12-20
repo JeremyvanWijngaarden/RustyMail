@@ -5,8 +5,11 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
+use std::borrow::Cow;
+
 use base64::Engine;
 use chrono::{DateTime, Datelike, Local, NaiveDate};
+use rust_i18n::t;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -135,23 +138,24 @@ struct Address {
 }
 
 impl Mail {
-    pub fn subject(&self) -> &str {
-        self.subject
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("(geen onderwerp)")
+    pub fn subject(&self) -> Cow<'_, str> {
+        match self.subject.as_deref().filter(|s| !s.is_empty()) {
+            Some(subject) => subject.into(),
+            None => t!("mail.no_subject"),
+        }
     }
 
-    pub fn sender(&self) -> &str {
-        self.from
-            .as_ref()
-            .and_then(|from| {
-                from.email_address
-                    .name
-                    .as_deref()
-                    .or(from.email_address.address.as_deref())
-            })
-            .unwrap_or("(onbekend)")
+    pub fn sender(&self) -> Cow<'_, str> {
+        let known = self.from.as_ref().and_then(|from| {
+            from.email_address
+                .name
+                .as_deref()
+                .or(from.email_address.address.as_deref())
+        });
+        match known {
+            Some(sender) => sender.into(),
+            None => t!("mail.unknown_sender"),
+        }
     }
 
     /// The first words of the body, as Outlook gives them for the message list.
@@ -179,34 +183,40 @@ impl Mail {
     }
 }
 
-const DAYS: [&str; 7] = ["ma", "di", "wo", "do", "vr", "za", "zo"];
-const MONTHS: [&str; 12] = [
-    "jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec",
-];
+/// Short weekday name, Monday first, in the current language.
+fn day_name(at: &DateTime<Local>) -> String {
+    let days = t!("date.days");
+    let index = at.weekday().num_days_from_monday() as usize;
+    days.split(',').nth(index).unwrap_or_default().to_owned()
+}
+
+fn month_name(at: &DateTime<Local>) -> String {
+    let months = t!("date.months");
+    months
+        .split(',')
+        .nth(at.month0() as usize)
+        .unwrap_or_default()
+        .to_owned()
+}
 
 fn day_and_month(at: &DateTime<Local>) -> String {
-    format!(
-        "{} {} {}",
-        DAYS[at.weekday().num_days_from_monday() as usize],
-        at.day(),
-        MONTHS[at.month0() as usize]
-    )
+    format!("{} {} {}", day_name(at), at.day(), month_name(at))
 }
 
 /// Time in the message list: the hour today, the weekday this week, else the date.
 pub fn list_time(at: &DateTime<Local>, today: NaiveDate) -> String {
     match (today - at.date_naive()).num_days() {
         0 => at.format("%H:%M").to_string(),
-        1..=6 => DAYS[at.weekday().num_days_from_monday() as usize].to_owned(),
-        _ => format!("{} {}", at.day(), MONTHS[at.month0() as usize]),
+        1..=6 => day_name(at),
+        _ => format!("{} {}", at.day(), month_name(at)),
     }
 }
 
 /// The heading above a day's messages in the list.
 pub fn day_group(at: &DateTime<Local>, today: NaiveDate) -> String {
     match (today - at.date_naive()).num_days() {
-        0 => "Vandaag".into(),
-        1 => "Gisteren".into(),
+        0 => t!("date.today").into(),
+        1 => t!("date.yesterday").into(),
         _ if at.year() == today.year() => day_and_month(at),
         _ => format!("{} {}", day_and_month(at), at.year()),
     }
@@ -429,9 +439,9 @@ impl Outlook {
             encode(attachment)
         );
         let answer = self.request("GET", &url, json!({}), None)?;
-        let content = answer["ContentBytes"].as_str().ok_or(
-            "dit soort bijlage (een bijgevoegde mail of link) kan RustyMail nog niet openen",
-        )?;
+        let content = answer["ContentBytes"]
+            .as_str()
+            .ok_or(t!("attachment.unsupported"))?;
         Ok(base64::engine::general_purpose::STANDARD.decode(content)?)
     }
 
@@ -538,7 +548,7 @@ fn wait_for_mail_tab(cdp: &mut Cdp, wait: Duration, give_up_on_login: bool) -> R
         }
         thread::sleep(Duration::from_millis(500));
     }
-    Err("not signed in to Outlook in time".into())
+    Err(t!("error.sign_in_timeout").into())
 }
 
 /// Rusty Teams' token lookup up to its `acquire` function, as a factory: `(factory)(options)` resolves to `acquire`.
@@ -576,13 +586,13 @@ pub fn parse_recipients(input: &str) -> std::result::Result<Vec<String>, String>
         .map(str::to_owned)
         .collect();
     if addresses.is_empty() {
-        return Err("vul minstens één ontvanger in".into());
+        return Err(t!("error.no_recipient").into());
     }
     match addresses
         .iter()
         .find(|address| !address.contains('@') || address.contains(' '))
     {
-        Some(bad) => Err(format!("geen geldig e-mailadres: {bad}")),
+        Some(bad) => Err(t!("error.invalid_address", address = bad).into()),
         None => Ok(addresses),
     }
 }
@@ -646,6 +656,7 @@ mod tests {
     #[test]
     fn formats_dutch_dates() {
         use chrono::TimeZone;
+        rust_i18n::set_locale("nl");
         let at = Local.with_ymd_and_hms(2026, 12, 20, 9, 41, 0).unwrap();
         let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
         assert_eq!(list_time(&at, day(2026, 12, 20)), "09:41");
@@ -670,6 +681,7 @@ mod tests {
 
     #[test]
     fn reads_rest_messages() {
+        rust_i18n::set_locale("nl");
         let mail: Mail = serde_json::from_value(json!({
             "Id": "x", "Subject": null, "IsRead": false, "ReceivedDateTime": "2026-12-20T00:00:26Z",
             "Flag": {"FlagStatus": "Flagged"},
@@ -677,7 +689,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            (mail.subject(), mail.sender()),
+            (mail.subject().as_ref(), mail.sender().as_ref()),
             ("(geen onderwerp)", "hans@example.com")
         );
         assert!(mail.received_at().is_some());

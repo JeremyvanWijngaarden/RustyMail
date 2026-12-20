@@ -7,12 +7,19 @@ mod update;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
+use std::borrow::Cow;
+
+use rust_i18n::t;
+
 use iced::widget::{
     button, column, container, image, mouse_area, rich_text, row, rule, scrollable, space, span,
     stack, text, text_editor, text_input, tooltip,
 };
 use iced::window::{self, Direction};
 use iced::{Alignment, Element, Font, Length, Padding, Subscription, Task, font};
+
+// Every text the user sees lives in locales/<language>.yml; English fills in what a language lacks.
+rust_i18n::i18n!("locales", fallback = "en");
 
 use style::{Colors, MONO, SANS, icon, icons, weight};
 
@@ -248,7 +255,7 @@ enum Message {
         mail: String,
         folder: Option<String>,
         was_unread: bool,
-        done: Result<&'static str, String>,
+        done: Result<String, String>,
     },
     Flagged {
         mail: String,
@@ -306,9 +313,7 @@ fn boot() -> (App, Task<Message>) {
             update::Place::Loose => Offer::Install,
             _ => Offer::Nothing,
         },
-        status:
-            "Verbinden met Outlook… (een browservenster verschijnt alleen als je moet inloggen)"
-                .into(),
+        status: t!("status.connecting").into(),
         ..App::default()
     };
     let connect = background(|| {
@@ -333,7 +338,7 @@ fn boot() -> (App, Task<Message>) {
 fn update(app: &mut App, message: Message) -> Task<Message> {
     match message {
         Message::Connected(Ok(session)) => {
-            app.status = "Mappen laden…".into();
+            app.status = t!("status.loading_folders").into();
             let folders = session.run(|outlook| outlook.folders());
             app.session = Some(session);
             Task::perform(folders, Message::Folders)
@@ -341,9 +346,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::Install => {
             app.offer = Offer::Installing;
             Task::perform(background(update::install), |done| {
-                Message::Placed(
-                    done.map(|()| "RustyMail is geïnstalleerd en staat in je menu.".into()),
-                )
+                Message::Placed(done.map(|()| t!("offer.installed").into()))
             })
         }
         Message::CheckUpdate => Task::perform(background(update::check), Message::UpdateFound),
@@ -362,7 +365,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::perform(
                 background(move || {
                     update::download(&found)
-                        .map(|()| format!("RustyMail {} staat klaar.", found.version))
+                        .map(|()| t!("offer.ready", version = found.version).into())
                 }),
                 Message::Placed,
             )
@@ -372,7 +375,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 Ok(text) => app.offer = Offer::Restart(text),
                 Err(error) => {
                     app.offer = Offer::Nothing;
-                    app.status = format!("Niet gelukt: {error}");
+                    app.status = t!("status.failed", error = error).into();
                 }
             }
             Task::none()
@@ -404,7 +407,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::Restarted(done) => match done {
             Ok(()) => iced::exit(),
             Err(error) => {
-                app.status = format!("Herstarten mislukt: {error}. Start RustyMail opnieuw.");
+                app.status = t!("status.restart_failed", error = error).into();
                 Task::none()
             }
         },
@@ -431,7 +434,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if query.is_empty() {
                 return update(app, Message::ClearSearch);
             }
-            app.status = "Zoeken…".into();
+            app.status = t!("status.searching").into();
             app.searching = Some(query.clone());
             app.mails.clear();
             app.open = None;
@@ -451,7 +454,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                         };
                         app.mails = mails;
                     }
-                    Err(error) => app.status = format!("Zoeken mislukt: {error}"),
+                    Err(error) => app.status = t!("status.search_failed", error = error).into(),
                 }
             }
             Task::none()
@@ -469,8 +472,8 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 return Task::none();
             };
             let (destination, done) = match message {
-                Message::Archive => ("archive", "Gearchiveerd"),
-                _ => ("deleteditems", "Verwijderd"),
+                Message::Archive => ("archive", t!("status.archived")),
+                _ => ("deleteditems", t!("status.deleted")),
             };
             let (id, folder, was_unread) = (
                 mail.id.clone(),
@@ -484,7 +487,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                     mail: id.clone(),
                     folder: folder.clone(),
                     was_unread,
-                    done: result.map(|()| done),
+                    done: result.map(|()| done.to_string()),
                 },
             )
         }
@@ -508,9 +511,9 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                     {
                         folder.unread_item_count = folder.unread_item_count.saturating_sub(1);
                     }
-                    app.status = done.into();
+                    app.status = done;
                 }
-                Err(error) => app.status = format!("Niet gelukt: {error}"),
+                Err(error) => app.status = t!("status.failed", error = error).into(),
             }
             Task::none()
         }
@@ -540,7 +543,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                         mail.set_flagged(flagged);
                     }
                 }
-                Err(error) => app.status = format!("Markeren mislukt: {error}"),
+                Err(error) => app.status = t!("status.flag_failed", error = error).into(),
             }
             Task::none()
         }
@@ -549,7 +552,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::Connected(Err(error)) | Message::Folders(Err(error)) => {
-            app.status = format!("Fout: {error}");
+            app.status = t!("status.error", error = error).into();
             Task::none()
         }
         Message::Folders(Ok(folders)) => {
@@ -567,7 +570,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             let Some(session) = &app.session else {
                 return Task::none();
             };
-            app.status = "Berichten laden…".into();
+            app.status = t!("status.loading_messages").into();
             app.folder = Some(id.clone());
             app.searching = None;
             app.search.clear();
@@ -607,12 +610,12 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                         app.mails = mails;
                         match new {
                             0 => {}
-                            1 => app.status = "1 nieuw bericht".into(),
-                            new => app.status = format!("{new} nieuwe berichten"),
+                            1 => app.status = t!("status.new_mail_one").into(),
+                            new => app.status = t!("status.new_mail_many", count = new).into(),
                         }
                     }
                 }
-                Err(error) => app.status = format!("Vernieuwen mislukt: {error}"),
+                Err(error) => app.status = t!("status.refresh_failed", error = error).into(),
             }
             Task::none()
         }
@@ -623,7 +626,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                         app.status = format!("{} berichten", mails.len());
                         app.mails = mails;
                     }
-                    Err(error) => app.status = format!("Fout: {error}"),
+                    Err(error) => app.status = t!("status.error", error = error).into(),
                 }
             }
             Task::none()
@@ -633,7 +636,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 return Task::none();
             };
             app.open = Some(id.clone());
-            app.body = plain_spans("Laden…");
+            app.body = plain_spans(&t!("status.loading"));
             app.body_html = None;
             app.body_to.clear();
             app.attachments.clear();
@@ -679,7 +682,11 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                     ..
                 }) => (html::render(&content), Some(content), to),
                 Ok(MailBody { content, to, .. }) => (plain_spans(&content), None, to),
-                Err(error) => (plain_spans(&format!("Fout: {error}")), None, Vec::new()),
+                Err(error) => (
+                    plain_spans(&t!("status.error", error = error)),
+                    None,
+                    Vec::new(),
+                ),
             };
             // A reply opened while the original was still loading gets its quote now.
             if let Some(compose) = &mut app.compose
@@ -700,7 +707,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::OpenLink(url) => {
             if let Err(error) = open_link(&url) {
-                app.status = format!("Kon link niet openen: {error}");
+                app.status = t!("status.link_failed", error = error).into();
             }
             Task::none()
         }
@@ -708,7 +715,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if let Some(html) = &app.body_html
                 && let Err(error) = open_html(html)
             {
-                app.status = format!("Kon niet openen in browser: {error}");
+                app.status = t!("status.browser_failed", error = error).into();
             }
             Task::none()
         }
@@ -749,10 +756,10 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                     let bytes = outlook.attachment_bytes(&mail, &id)?;
                     Ok(if save {
                         let path = save_download(&name, &bytes)?;
-                        format!("Opgeslagen in {}", path.display())
+                        t!("attachment.saved", path = path.display()).into()
                     } else {
                         open_file(&name, &bytes)?;
-                        format!("{name} geopend")
+                        t!("attachment.opened", name = name).into()
                     })
                 }),
                 Message::AttachmentDone,
@@ -776,11 +783,8 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                     });
                 }
                 Ok(Some(_)) => {} // the user moved on to another message
-                Ok(None) => {
-                    app.status =
-                        format!("{name} geopend (installeer poppler-utils om PDF's hier te tonen)")
-                }
-                Err(error) => app.status = format!("Fout bij bijlage: {error}"),
+                Ok(None) => app.status = t!("attachment.opened_no_pdf", name = name).into(),
+                Err(error) => app.status = t!("attachment.failed", error = error).into(),
             }
             Task::none()
         }
@@ -792,12 +796,13 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if let Some(pdf) = &app.pdf
                 && let Err(error) = open_externally(pdf.file.as_os_str())
             {
-                app.status = format!("Kon PDF niet openen: {error}");
+                app.status = t!("status.pdf_failed", error = error).into();
             }
             Task::none()
         }
         Message::AttachmentDone(result) => {
-            app.status = result.unwrap_or_else(|error| format!("Fout bij bijlage: {error}"));
+            app.status =
+                result.unwrap_or_else(|error| t!("attachment.failed", error = error).into());
             Task::none()
         }
         Message::MarkedRead {
@@ -821,20 +826,22 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::Respond(how) => {
             if let Some(mail) = app.open_mail() {
                 let (to, prefix) = match how {
-                    Respond::Reply => (mail.sender().to_owned(), "RE"),
-                    Respond::ReplyAll => {
-                        (format!("{} en alle andere ontvangers", mail.sender()), "RE")
-                    }
+                    Respond::Reply => (mail.sender().into_owned(), "RE"),
+                    Respond::ReplyAll => (
+                        t!("compose.reply_all_to", sender = mail.sender()).into(),
+                        "RE",
+                    ),
                     Respond::Forward => (String::new(), "FW"),
                 };
                 app.compose = Some(Compose {
                     quote_header: match mail.received_at() {
-                        Some(at) => format!(
-                            "Op {} schreef {}:",
-                            outlook::long_time(&at, " om "),
-                            mail.sender()
-                        ),
-                        None => format!("{} schreef:", mail.sender()),
+                        Some(at) => t!(
+                            "compose.quote_header",
+                            date = outlook::long_time(&at, &t!("compose.at")),
+                            sender = mail.sender()
+                        )
+                        .into(),
+                        None => t!("compose.quote_header_undated", sender = mail.sender()).into(),
                     },
                     quote: html::plain(&app.body),
                     ..Compose::new(
@@ -908,7 +915,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             let addresses = || -> Result<_, String> {
                 let to = compose.to.all()?;
                 if to.is_empty() {
-                    return Err("vul minstens één ontvanger in".into());
+                    return Err(t!("error.no_recipient").into());
                 }
                 Ok((to, compose.cc.all()?, compose.bcc.all()?))
             };
@@ -917,7 +924,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 false => match addresses() {
                     Ok(addresses) => addresses,
                     Err(error) => {
-                        app.status = format!("Niet verzonden: {error}");
+                        app.status = t!("status.not_sent", error = error).into();
                         return Task::none();
                     }
                 },
@@ -931,12 +938,12 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             });
             let job = session.run(job);
             compose.sending = true;
-            app.status = "Versturen…".into();
+            app.status = t!("status.sending").into();
             Task::perform(job, Message::Sent)
         }
         Message::Sent(Ok(())) => {
             app.compose = None;
-            app.status = "Verzonden".into();
+            app.status = t!("status.sent").into();
             Task::none()
         }
         Message::Sent(Err(error)) => {
@@ -944,7 +951,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if let Some(compose) = &mut app.compose {
                 compose.sending = false;
             }
-            app.status = format!("Niet verzonden: {error}");
+            app.status = t!("status.not_sent", error = error).into();
             Task::none()
         }
         Message::Discard => {
@@ -954,7 +961,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::MarkedRead {
             done: Err(error), ..
         } => {
-            app.status = format!("Kon niet als gelezen markeren: {error}");
+            app.status = t!("status.mark_read_failed", error = error).into();
             Task::none()
         }
     }
@@ -988,17 +995,22 @@ fn view(app: &App) -> Element<'_, Message> {
             row![
                 icon_button(
                     icons::MINIMIZE,
-                    "Minimaliseren",
+                    t!("window.minimize"),
                     Some(Message::WindowMinimize),
                     c
                 ),
                 icon_button(
                     icons::MAXIMIZE,
-                    "Maximaliseren",
+                    t!("window.maximize"),
                     Some(Message::WindowToggleMaximize),
                     c
                 ),
-                icon_button(icons::CLOSE, "Sluiten", Some(Message::WindowClose), c),
+                icon_button(
+                    icons::CLOSE,
+                    t!("window.close"),
+                    Some(Message::WindowClose),
+                    c
+                ),
             ]
             .spacing(2),
         ]
@@ -1026,7 +1038,7 @@ fn view(app: &App) -> Element<'_, Message> {
         (None, None) => container(
             column![
                 icon(icons::MAIL, 32.0, c.muted),
-                text("Kies een bericht").color(c.muted)
+                text(t!("reading.pick")).color(c.muted)
             ]
             .spacing(10)
             .align_x(Alignment::Center),
@@ -1071,7 +1083,7 @@ fn search_box(app: &App, c: Colors) -> Element<'_, Message> {
     container(
         row![
             icon(icons::SEARCH, 15.0, c.muted),
-            text_input("Zoeken in mail", &app.search)
+            text_input(&t!("search.placeholder"), &app.search)
                 .id(SEARCH_FIELD)
                 .on_input(Message::SearchInput)
                 .on_submit(Message::Search)
@@ -1098,24 +1110,28 @@ fn search_box(app: &App, c: Colors) -> Element<'_, Message> {
 
 /// The banner about installing or updating; nothing when there is no offer.
 fn offer_view(offer: &Offer, c: Colors) -> Element<'_, Message> {
-    let (message, action): (String, Option<(&str, Option<Message>)>) = match offer {
+    type Action = Option<(Cow<'static, str>, Option<Message>)>;
+    let (message, action): (String, Action) = match offer {
         Offer::Nothing => return space().height(0).into(),
         Offer::Install => (
-            "Installeer RustyMail om het vanuit je menu te starten en automatisch bij te werken."
-                .into(),
-            Some(("Installeren", Some(Message::Install))),
+            t!("offer.install_prompt").into(),
+            Some((t!("offer.install"), Some(Message::Install))),
         ),
-        Offer::Installing => ("Installeren…".into(), None),
+        Offer::Installing => (t!("offer.installing").into(), None),
         Offer::Update(found) => (
-            format!(
-                "RustyMail {} is beschikbaar (je hebt {}).",
-                found.version,
-                update::VERSION
-            ),
-            Some(("Bijwerken", Some(Message::StartUpdate))),
+            t!(
+                "offer.available",
+                new = found.version,
+                current = update::VERSION
+            )
+            .into(),
+            Some((t!("offer.update"), Some(Message::StartUpdate))),
         ),
-        Offer::Downloading(version) => (format!("RustyMail {version} downloaden…"), None),
-        Offer::Restart(text) => (text.clone(), Some(("Herstarten", Some(Message::Restart)))),
+        Offer::Downloading(version) => (t!("offer.downloading", version = version).into(), None),
+        Offer::Restart(text) => (
+            text.clone(),
+            Some((t!("offer.restart"), Some(Message::Restart))),
+        ),
     };
     let mut banner = row![
         icon(icons::REFRESH, 15.0, c.accent),
@@ -1136,7 +1152,7 @@ fn offer_view(offer: &Offer, c: Colors) -> Element<'_, Message> {
             .on_press_maybe(on_press),
         );
         banner = banner.push(
-            button(text("Niet nu").color(c.muted))
+            button(text(t!("offer.not_now")).color(c.muted))
                 .height(28)
                 .padding([6, 10])
                 .style(style::icon_button(c))
@@ -1190,7 +1206,7 @@ fn sidebar_view(app: &App, c: Colors) -> Element<'_, Message> {
     let new_mail = button(
         row![
             icon(icons::PEN, 16.0, c.on_accent),
-            text("Nieuw bericht").font(weight(SANS, font::Weight::Semibold)),
+            text(t!("compose.new")).font(weight(SANS, font::Weight::Semibold)),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
@@ -1270,7 +1286,13 @@ fn sidebar_view(app: &App, c: Colors) -> Element<'_, Message> {
     container(
         column![
             new_mail,
-            container(text("Mappen").size(11).font(MONO).color(c.muted)).padding(Padding {
+            container(
+                text(t!("sidebar.folders"))
+                    .size(11)
+                    .font(MONO)
+                    .color(c.muted)
+            )
+            .padding(Padding {
                 top: 14.0,
                 right: 10.0,
                 bottom: 6.0,
@@ -1339,13 +1361,19 @@ fn list_view(app: &App, c: Colors) -> Element<'_, Message> {
         .iter()
         .find(|folder| app.folder.as_ref() == Some(&folder.id));
     let (title, subtitle) = match &app.searching {
-        Some(query) => ("Zoekresultaten", format!("“{}”", style::clip(query, 24))),
+        Some(query) => (
+            t!("list.search_results"),
+            format!("“{}”", style::clip(query, 24)),
+        ),
         None => (
-            folder.map_or("", |folder| folder.display_name.as_str()),
-            format!(
-                "{} ongelezen",
-                folder.map_or(0, |folder| folder.unread_item_count)
-            ),
+            folder.map_or(Cow::Borrowed(""), |folder| {
+                folder.display_name.as_str().into()
+            }),
+            t!(
+                "list.unread",
+                count = folder.map_or(0, |folder| folder.unread_item_count)
+            )
+            .into(),
         ),
     };
     let head = row![
@@ -1355,7 +1383,7 @@ fn list_view(app: &App, c: Colors) -> Element<'_, Message> {
             .wrapping(text::Wrapping::None),
         text(subtitle).size(11).font(MONO).color(c.muted),
         space::horizontal(),
-        icon_button(icons::REFRESH, "Vernieuwen", Some(Message::Tick), c),
+        icon_button(icons::REFRESH, t!("list.refresh"), Some(Message::Tick), c),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -1445,7 +1473,7 @@ fn mail_row(mail: &Mail, selected: bool, time: String, c: Colors) -> Element<'_,
         space().width(0).into()
     };
     let top = row![
-        text(style::clip(mail.sender(), 32))
+        text(style::clip(&mail.sender(), 32))
             .font(strong)
             .wrapping(text::Wrapping::None),
         space::horizontal(),
@@ -1460,7 +1488,7 @@ fn mail_row(mail: &Mail, selected: bool, time: String, c: Colors) -> Element<'_,
     .align_y(Alignment::Center);
     let lines = column![
         top,
-        text(style::clip(mail.subject(), 40))
+        text(style::clip(&mail.subject(), 40))
             .font(strong)
             .wrapping(text::Wrapping::None),
         text(style::clip(mail.preview(), 52))
@@ -1475,7 +1503,7 @@ fn mail_row(mail: &Mail, selected: bool, time: String, c: Colors) -> Element<'_,
                 top: 13.0,
                 ..Padding::ZERO
             }),
-            style::avatar(mail.sender(), 32.0),
+            style::avatar(&mail.sender(), 32.0),
             container(lines).width(Length::Fill).clip(true),
         ]
         .spacing(8),
@@ -1496,40 +1524,45 @@ fn reading_view<'a>(app: &'a App, mail: &'a Mail, c: Colors) -> Element<'a, Mess
     let toolbar = row![
         outline_button(
             icons::REPLY,
-            "Beantwoorden",
+            t!("reading.reply"),
             Some(Message::Respond(Respond::Reply)),
             c
         ),
         outline_button(
             icons::REPLY_ALL,
-            "Allen",
+            t!("reading.reply_all"),
             Some(Message::Respond(Respond::ReplyAll)),
             c
         ),
         outline_button(
             icons::FORWARD,
-            "Doorsturen",
+            t!("reading.forward"),
             Some(Message::Respond(Respond::Forward)),
             c
         ),
         container(rule::vertical(1).style(style::line(c))).height(20),
-        icon_button(icons::ARCHIVE, "Archiveren", Some(Message::Archive), c),
+        icon_button(
+            icons::ARCHIVE,
+            t!("reading.archive"),
+            Some(Message::Archive),
+            c
+        ),
         tinted_icon_button(
             icons::FLAG,
             if mail.flagged() {
-                "Markering opheffen"
+                t!("reading.unflag")
             } else {
-                "Markeren"
+                t!("reading.flag")
             },
             Some(Message::ToggleFlag),
             c,
             if mail.flagged() { c.accent } else { c.muted },
         ),
-        icon_button(icons::TRASH, "Verwijderen", Some(Message::Delete), c),
+        icon_button(icons::TRASH, t!("reading.delete"), Some(Message::Delete), c),
         space::horizontal(),
         outline_button(
             icons::EXTERNAL,
-            "Openen in browser",
+            t!("reading.open_in_browser"),
             app.body_html.as_ref().map(|_| Message::OpenInBrowser),
             c
         ),
@@ -1540,13 +1573,13 @@ fn reading_view<'a>(app: &'a App, mail: &'a Mail, c: Colors) -> Element<'a, Mess
     let to: Element<'_, Message> = if app.body_to.is_empty() {
         space().into()
     } else {
-        text(format!("Aan: {}", app.body_to.join(", ")))
+        text(t!("reading.to", names = app.body_to.join(", ")))
             .size(12.5)
             .color(c.muted)
             .into()
     };
     let sender = row![
-        style::avatar(mail.sender(), 40.0),
+        style::avatar(&mail.sender(), 40.0),
         column![
             text(mail.sender()).font(weight(SANS, font::Weight::Semibold)),
             to
@@ -1592,7 +1625,7 @@ fn reading_view<'a>(app: &'a App, mail: &'a Mail, c: Colors) -> Element<'a, Mess
             open,
             icon_button(
                 icons::DOWNLOAD,
-                "Opslaan in Downloads",
+                t!("attachment.save_downloads"),
                 Some(Message::Attachment {
                     id: attachment.id.clone(),
                     save: true,
@@ -1630,19 +1663,14 @@ fn reading_view<'a>(app: &'a App, mail: &'a Mail, c: Colors) -> Element<'a, Mess
 
 fn pdf_view(pdf: &Pdf, c: Colors) -> Element<'_, Message> {
     let toolbar = row![
-        icon_button(
-            icons::CLOSE,
-            "Terug naar het bericht",
-            Some(Message::ClosePdf),
-            c
-        ),
+        icon_button(icons::CLOSE, t!("pdf.back"), Some(Message::ClosePdf), c),
         text(&pdf.name)
             .font(weight(SANS, font::Weight::Semibold))
             .wrapping(text::Wrapping::None),
         space::horizontal(),
         outline_button(
             icons::DOWNLOAD,
-            "Opslaan",
+            t!("pdf.save"),
             Some(Message::Attachment {
                 id: pdf.attachment.clone(),
                 save: true,
@@ -1651,7 +1679,7 @@ fn pdf_view(pdf: &Pdf, c: Colors) -> Element<'_, Message> {
         ),
         outline_button(
             icons::EXTERNAL,
-            "Openen in app",
+            t!("pdf.open_in_app"),
             Some(Message::OpenPdfExternally),
             c
         ),
@@ -1676,7 +1704,7 @@ fn pdf_view(pdf: &Pdf, c: Colors) -> Element<'_, Message> {
 
 fn outline_button<'a>(
     paths: &'static str,
-    label: &'a str,
+    label: impl text::IntoFragment<'a>,
     on_press: Option<Message>,
     c: Colors,
 ) -> Element<'a, Message> {
@@ -1701,7 +1729,7 @@ fn outline_button<'a>(
 /// An icon-only button; `label` shows as its tooltip.
 fn icon_button<'a>(
     paths: &'static str,
-    label: &'a str,
+    label: impl text::IntoFragment<'a>,
     on_press: Option<Message>,
     c: Colors,
 ) -> Element<'a, Message> {
@@ -1710,7 +1738,7 @@ fn icon_button<'a>(
 
 fn tinted_icon_button<'a>(
     paths: &'static str,
-    label: &'a str,
+    label: impl text::IntoFragment<'a>,
     on_press: Option<Message>,
     c: Colors,
     tint: iced::Color,
@@ -1770,9 +1798,7 @@ fn body_view(spans: &[html::Span]) -> Element<'_, Message> {
 /// Opens an http(s) or mailto link in the user's own browser or mail handler.
 fn open_link(url: &str) -> std::io::Result<()> {
     if !html::is_safe_link(url) {
-        return Err(std::io::Error::other(
-            "alleen http-, https- en mailto-links",
-        ));
+        return Err(std::io::Error::other(t!("error.link_scheme")));
     }
     open_externally(std::ffi::OsStr::new(url))
 }
@@ -1858,7 +1884,7 @@ fn save_download(name: &str, bytes: &[u8]) -> std::io::Result<std::path::PathBuf
         .or_else(|| {
             std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join("Downloads"))
         })
-        .ok_or_else(|| std::io::Error::other("geen Downloads-map gevonden"))?;
+        .ok_or_else(|| std::io::Error::other(t!("error.no_downloads")))?;
     std::fs::create_dir_all(&dir)?;
     let name = safe_file_name(name);
     for copy in 0..1000 {
@@ -1876,7 +1902,7 @@ fn save_download(name: &str, bytes: &[u8]) -> std::io::Result<std::path::PathBuf
             Err(error) => return Err(error),
         }
     }
-    Err(std::io::Error::other("te veel bestanden met deze naam"))
+    Err(std::io::Error::other(t!("error.too_many_files")))
 }
 
 /// The sender picks the name: keep it to one plain file name inside the target folder.
@@ -1894,7 +1920,7 @@ fn safe_file_name(name: &str) -> String {
     // No hidden files, and no "." or "..".
     let name = name.trim().trim_start_matches('.');
     if name.is_empty() {
-        "bijlage".into()
+        t!("attachment.default_name").into()
     } else {
         name.to_owned()
     }
@@ -1936,7 +1962,11 @@ fn open_externally(target: &std::ffi::OsStr) -> std::io::Result<()> {
 }
 
 /// One line of the compose header: a muted label, then its content.
-fn field_row<'a>(label: &'a str, content: Element<'a, Message>, c: Colors) -> Element<'a, Message> {
+fn field_row<'a>(
+    label: impl text::IntoFragment<'a>,
+    content: Element<'a, Message>,
+    c: Colors,
+) -> Element<'a, Message> {
     column![
         container(
             row![text(label).size(12.5).color(c.muted).width(74), content]
@@ -1982,11 +2012,11 @@ fn recipients_view(
         .into()
     });
     let placeholder = if recipients.chips.is_empty() {
-        "Naam@voorbeeld.nl, Enter of ; voor de volgende"
+        t!("compose.address_hint")
     } else {
-        ""
+        Cow::Borrowed("")
     };
-    let input = text_input(placeholder, &recipients.typing)
+    let input = text_input(&placeholder, &recipients.typing)
         .on_input_maybe(editable.then_some(move |typed| Message::RecipientInput(field, typed)))
         .on_submit(Message::CommitRecipient(field))
         .style(style::bare_input(c))
@@ -2007,12 +2037,12 @@ fn compose_view(compose: &Compose, c: Colors) -> Element<'_, Message> {
     let editable = !compose.sending;
     let how = compose.answers.as_ref().map(|(how, _)| *how);
     let title = match how {
-        None => "Nieuw bericht",
-        Some(Respond::Reply) => "Beantwoorden",
-        Some(Respond::ReplyAll) => "Allen beantwoorden",
-        Some(Respond::Forward) => "Doorsturen",
+        None => t!("compose.new"),
+        Some(Respond::Reply) => t!("compose.reply"),
+        Some(Respond::ReplyAll) => t!("compose.reply_all"),
+        Some(Respond::Forward) => t!("compose.forward"),
     };
-    let field = |label, content| field_row(label, content, c);
+    let field = |label: Cow<'static, str>, content| field_row(label, content, c);
     let subject_font = weight(SANS, font::Weight::Semibold);
     let to: Element<'_, Message> = match how {
         Some(Respond::Reply | Respond::ReplyAll) => text(&compose.to_label).into(),
@@ -2030,9 +2060,12 @@ fn compose_view(compose: &Compose, c: Colors) -> Element<'_, Message> {
     };
     let copies: Element<'_, Message> = if compose.copies {
         column![
-            field("Cc", recipients_view(Field::Cc, &compose.cc, editable, c)),
             field(
-                "Bcc",
+                "Cc".into(),
+                recipients_view(Field::Cc, &compose.cc, editable, c)
+            ),
+            field(
+                "Bcc".into(),
                 recipients_view(Field::Bcc, &compose.bcc, editable, c)
             ),
         ]
@@ -2041,7 +2074,7 @@ fn compose_view(compose: &Compose, c: Colors) -> Element<'_, Message> {
         space().height(0).into()
     };
     let subject: Element<'_, Message> = match how {
-        None => text_input("Onderwerp", &compose.subject)
+        None => text_input(&t!("compose.subject"), &compose.subject)
             .on_input_maybe(editable.then_some(Message::EditSubject))
             .style(style::bare_input(c))
             .font(subject_font)
@@ -2085,9 +2118,9 @@ fn compose_view(compose: &Compose, c: Colors) -> Element<'_, Message> {
         row![
             icon(icons::SENT, 15.0, c.on_accent),
             text(if compose.sending {
-                "Versturen…"
+                t!("compose.sending")
             } else {
-                "Verzenden"
+                t!("compose.send")
             })
             .font(weight(SANS, font::Weight::Semibold)),
         ]
@@ -2107,7 +2140,7 @@ fn compose_view(compose: &Compose, c: Colors) -> Element<'_, Message> {
                 space::horizontal(),
                 icon_button(
                     icons::CLOSE,
-                    "Sluiten zonder versturen",
+                    t!("compose.close"),
                     editable.then_some(Message::Discard),
                     c
                 ),
@@ -2123,11 +2156,11 @@ fn compose_view(compose: &Compose, c: Colors) -> Element<'_, Message> {
         })
         .center_y(52),
         rule::horizontal(1).style(style::line(c)),
-        field("Aan", to),
+        field(t!("compose.to"), to),
         copies,
-        field("Onderwerp", subject),
+        field(t!("compose.subject"), subject),
         text_editor(&compose.body)
-            .placeholder("Typ je bericht…")
+            .placeholder(t!("compose.body"))
             .on_action(Message::EditBody)
             .style(style::bare_editor(c))
             .size(14)
@@ -2141,7 +2174,7 @@ fn compose_view(compose: &Compose, c: Colors) -> Element<'_, Message> {
                 space::horizontal(),
                 icon_button(
                     icons::TRASH,
-                    "Concept weggooien",
+                    t!("compose.discard"),
                     editable.then_some(Message::Discard),
                     c
                 ),
@@ -2182,7 +2215,19 @@ fn shortcut(event: iced::keyboard::Event) -> Option<Message> {
     }
 }
 
+/// The language from the usual locale variables ("nl_NL.UTF-8" gives "nl"), when RustyMail has it.
+fn system_language(vars: &[Option<String>]) -> Option<String> {
+    let value = vars.iter().flatten().find(|value| !value.is_empty())?;
+    let language = value.split(['_', '.', '@', '-']).next()?.to_lowercase();
+    rust_i18n::available_locales!()
+        .iter()
+        .any(|known| *known == language)
+        .then_some(language)
+}
+
 fn main() -> iced::Result {
+    let vars = ["LC_ALL", "LC_MESSAGES", "LANG"].map(|name| std::env::var(name).ok());
+    rust_i18n::set_locale(system_language(&vars).as_deref().unwrap_or("en"));
     iced::application(boot, update, view)
         .subscription(subscription)
         .title("RustyMail")
@@ -2275,6 +2320,7 @@ mod attachment_tests {
 
     #[test]
     fn sender_chosen_names_stay_inside_the_folder() {
+        rust_i18n::set_locale("nl");
         assert_eq!(safe_file_name("rapport.pdf"), "rapport.pdf");
         assert_eq!(safe_file_name("../../.bashrc"), "_.._.bashrc");
         assert_eq!(safe_file_name(".bashrc"), "bashrc");
@@ -2289,5 +2335,42 @@ mod attachment_tests {
         assert_eq!(numbered("rapport.pdf", 2), "rapport (2).pdf");
         assert_eq!(numbered("archief.tar.gz", 1), "archief.tar (1).gz");
         assert_eq!(numbered("LEESMIJ", 1), "LEESMIJ (1)");
+    }
+}
+
+#[cfg(test)]
+mod i18n_tests {
+    use super::system_language;
+
+    #[test]
+    fn picks_the_first_set_locale_variable() {
+        let some = |value: &str| Some(value.to_owned());
+        assert_eq!(system_language(&[None, some("nl_NL.UTF-8")]), some("nl"));
+        assert_eq!(
+            system_language(&[some(""), some("en_GB.UTF-8")]),
+            some("en")
+        );
+        assert_eq!(system_language(&[some("de_DE.UTF-8"), some("nl_NL")]), None);
+        assert_eq!(system_language(&[some("C")]), None);
+    }
+
+    /// A key one language lacks shows in English, so a missing translation is easy to miss.
+    #[test]
+    fn every_language_has_every_key() {
+        let keys = |file: &str| -> Vec<String> {
+            let path = format!("{}/locales/{file}", env!("CARGO_MANIFEST_DIR"));
+            let mut keys: Vec<String> = std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.split_once(':').map(|(key, _)| key.to_owned()))
+                .collect();
+            keys.sort();
+            keys
+        };
+        let english = keys("en.yml");
+        for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/locales")).unwrap() {
+            let file = entry.unwrap().file_name().into_string().unwrap();
+            assert_eq!(keys(&file), english, "{file} differs from en.yml");
+        }
     }
 }
