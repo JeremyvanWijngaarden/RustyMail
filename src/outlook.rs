@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use std::borrow::Cow;
 
 use base64::Engine;
-use chrono::{DateTime, Datelike, Local, NaiveDate};
+use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveDateTime};
 use rust_i18n::t;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -180,6 +180,227 @@ impl Mail {
         DateTime::parse_from_rfc3339(&self.received_date_time)
             .ok()
             .map(|time| time.with_timezone(&Local))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Event {
+    pub id: String,
+    subject: Option<String>,
+    start: When,
+    end: When,
+    #[serde(default)]
+    pub is_all_day: bool,
+    #[serde(default)]
+    pub is_cancelled: bool,
+    location: Option<Location>,
+    #[serde(default)]
+    pub is_organizer: bool,
+    #[serde(default)]
+    pub response_requested: bool,
+    response_status: Option<Response>,
+    #[serde(default)]
+    pub is_reminder_on: bool,
+    #[serde(default)]
+    pub reminder_minutes_before_start: u32,
+    /// "SingleInstance", or "Occurrence" and "Exception" for one of a series.
+    #[serde(default, rename = "Type")]
+    kind: String,
+    /// Index into the calendars `week` was given; picks the colour.
+    #[serde(skip)]
+    pub calendar: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Response {
+    response: String,
+}
+
+/// One of the user's calendars, as the sidebar lists them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Calendar {
+    pub id: String,
+    pub name: String,
+}
+
+/// What only the open event needs: who comes and how to join.
+#[derive(Debug, Clone, Default)]
+pub struct EventDetail {
+    /// (name, response): "Organizer", "Accepted", "TentativelyAccepted", "Declined" or "None".
+    pub attendees: Vec<(String, String)>,
+    pub join_url: Option<String>,
+    /// The description, without Teams' join block; empty when nothing else is written.
+    pub note: Vec<crate::html::Span>,
+}
+
+/// A start or end; `week` asks Outlook for these in UTC.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct When {
+    date_time: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Location {
+    display_name: Option<String>,
+}
+
+const EVENT_FIELDS: &str = "Subject,Start,End,IsAllDay,IsCancelled,Location,\
+IsOrganizer,ResponseRequested,ResponseStatus,IsReminderOn,ReminderMinutesBeforeStart,Type";
+
+impl Event {
+    pub fn subject(&self) -> Cow<'_, str> {
+        match self.subject.as_deref().filter(|s| !s.is_empty()) {
+            Some(subject) => subject.into(),
+            None => t!("mail.no_subject"),
+        }
+    }
+
+    pub fn location(&self) -> &str {
+        self.location
+            .as_ref()
+            .and_then(|location| location.display_name.as_deref())
+            .unwrap_or_default()
+    }
+
+    pub fn starts_at(&self) -> Option<DateTime<Local>> {
+        self.local(&self.start)
+    }
+
+    pub fn ends_at(&self) -> Option<DateTime<Local>> {
+        self.local(&self.end)
+    }
+
+    /// The day it shows under in the agenda.
+    pub fn day(&self) -> Option<NaiveDate> {
+        self.starts_at().map(|at| at.date_naive())
+    }
+
+    /// An all-day event spans whole dates wherever you are, so its midnight is not converted.
+    fn local(&self, when: &When) -> Option<DateTime<Local>> {
+        let naive = NaiveDateTime::parse_from_str(&when.date_time, "%Y-%m-%dT%H:%M:%S%.f").ok()?;
+        if self.is_all_day {
+            naive.and_local_timezone(Local).earliest()
+        } else {
+            Some(naive.and_utc().with_timezone(&Local))
+        }
+    }
+
+    /// The last day it covers; an all-day event ends at midnight after it.
+    pub fn last_day(&self) -> Option<NaiveDate> {
+        let end = self.ends_at()?;
+        let last = if self.is_all_day {
+            end.date_naive().pred_opt()?
+        } else {
+            end.date_naive()
+        };
+        Some(last.max(self.day()?))
+    }
+
+    pub fn recurring(&self) -> bool {
+        matches!(self.kind.as_str(), "Occurrence" | "Exception")
+    }
+
+    /// The user's answer: "Accepted", "TentativelyAccepted", "Declined" or "None".
+    pub fn response(&self) -> &str {
+        self.response_status
+            .as_ref()
+            .map_or("None", |status| status.response.as_str())
+    }
+
+    pub fn set_response(&mut self, response: &str) {
+        self.response_status = Some(Response {
+            response: response.into(),
+        });
+    }
+
+    /// "09:00 – 10:30", or "Hele dag".
+    pub fn time_range(&self) -> String {
+        match (self.is_all_day, self.starts_at(), self.ends_at()) {
+            (true, _, _) => t!("calendar.all_day").into(),
+            (false, Some(start), Some(end)) => {
+                format!("{} – {}", start.format("%H:%M"), end.format("%H:%M"))
+            }
+            _ => String::new(),
+        }
+    }
+}
+
+/// The Monday of the week `day` is in.
+pub fn monday_of(day: NaiveDate) -> NaiveDate {
+    day - Days::new(day.weekday().num_days_from_monday().into())
+}
+
+pub fn first_of_month(day: NaiveDate) -> NaiveDate {
+    day.with_day(1).unwrap_or(day)
+}
+
+/// Full month name, in the current language.
+pub fn long_month(day: NaiveDate) -> String {
+    let months = t!("date.months_long");
+    months
+        .split(',')
+        .nth(day.month0() as usize)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Short weekday name of a date: "ma".
+pub fn weekday(day: NaiveDate) -> String {
+    let days = t!("date.days");
+    let index = day.weekday().num_days_from_monday() as usize;
+    days.split(',').nth(index).unwrap_or_default().to_owned()
+}
+
+/// The calendar's heading: "21 – 25 december 2026", "28 december – 1 januari 2027" or one day.
+pub fn range_title(first: NaiveDate, last: NaiveDate) -> String {
+    let year = last.year();
+    if first == last {
+        t!(
+            "calendar.title_day",
+            day = first.day(),
+            month = long_month(first),
+            year = year
+        )
+        .into()
+    } else if first.month() == last.month() {
+        t!(
+            "calendar.title_range",
+            from = first.day(),
+            to = last.day(),
+            month = long_month(last),
+            year = year
+        )
+        .into()
+    } else {
+        t!(
+            "calendar.title_months",
+            from = first.day(),
+            from_month = long_month(first),
+            to = last.day(),
+            to_month = long_month(last),
+            year = year
+        )
+        .into()
+    }
+}
+
+/// The heading above a day in the agenda: "Vandaag · ma 21 dec".
+pub fn agenda_day(day: NaiveDate, today: NaiveDate) -> String {
+    let Some(at) = day
+        .and_hms_opt(12, 0, 0)
+        .and_then(|noon| noon.and_local_timezone(Local).earliest())
+    else {
+        return day.to_string();
+    };
+    match (day - today).num_days() {
+        0 => format!("{} · {}", t!("date.today"), day_and_month(&at)),
+        1 => format!("{} · {}", t!("date.tomorrow"), day_and_month(&at)),
+        _ => day_and_month(&at),
     }
 }
 
@@ -499,6 +720,109 @@ impl Outlook {
         Ok(())
     }
 
+    pub fn calendars(&mut self) -> Result<Vec<Calendar>> {
+        let url = format!("{API}/calendars?$top=50&$select=Name");
+        Ok(
+            serde_json::from_value::<Page<Calendar>>(self.request(
+                "GET",
+                &url,
+                json!({}),
+                None,
+            )?)?
+            .value,
+        )
+    }
+
+    /// The week from Monday `monday` on in every calendar, repeating events expanded, earliest first.
+    pub fn week(&mut self, calendars: &[Calendar], monday: NaiveDate) -> Result<Vec<Event>> {
+        let utc = |day: NaiveDate| -> Result<String> {
+            let midnight = day
+                .and_hms_opt(0, 0, 0)
+                .and_then(|time| time.and_local_timezone(Local).earliest())
+                .ok_or("no local midnight")?;
+            Ok(midnight.to_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        };
+        let (from, to) = (encode(&utc(monday)?), encode(&utc(monday + Days::new(7))?));
+        let mut events = Vec::new();
+        for (index, calendar) in calendars.iter().enumerate() {
+            // shortcut: one page of 200 events per calendar; page with @odata.nextLink if a week ever holds more.
+            let url = format!(
+                "{API}/calendars/{}/calendarview?startDateTime={from}&endDateTime={to}&$top=200&$select={EVENT_FIELDS}",
+                encode(&calendar.id)
+            );
+            let headers = json!({"Prefer": "outlook.timezone=\"UTC\""});
+            let page: Page<Event> =
+                serde_json::from_value(self.request("GET", &url, headers, None)?)?;
+            events.extend(page.value.into_iter().map(|event| Event {
+                calendar: index,
+                ..event
+            }));
+        }
+        events.sort_by_key(|event| event.starts_at());
+        Ok(events)
+    }
+
+    pub fn event_detail(&mut self, id: &str) -> Result<EventDetail> {
+        let url = format!(
+            "{API}/events/{}?$select=Body,Attendees,Organizer,OnlineMeetingUrl",
+            encode(id)
+        );
+        let event = self.request("GET", &url, json!({}), None)?;
+        let name = |address: &Value| {
+            address["Name"]
+                .as_str()
+                .or(address["Address"].as_str())
+                .map(str::to_owned)
+        };
+        let organizer = name(&event["Organizer"]["EmailAddress"]);
+        let mut attendees: Vec<(String, String)> = organizer
+            .iter()
+            .map(|name| (name.clone(), "Organizer".to_owned()))
+            .collect();
+        for attendee in event["Attendees"].as_array().into_iter().flatten() {
+            let Some(who) = name(&attendee["EmailAddress"]) else {
+                continue;
+            };
+            if Some(&who) != organizer.as_ref() {
+                let response = attendee["Status"]["Response"].as_str().unwrap_or("None");
+                attendees.push((who, response.to_owned()));
+            }
+        }
+        let join_url = event["OnlineMeetingUrl"]
+            .as_str()
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned)
+            .or_else(|| teams_link(event["Body"]["Content"].as_str().unwrap_or_default()));
+        let body = &event["Body"];
+        let content = body["Content"].as_str().unwrap_or_default();
+        let html = body["ContentType"]
+            .as_str()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("html"));
+        let mut note = if html {
+            crate::html::render(&without_teams_block(content))
+        } else {
+            vec![crate::html::Span {
+                text: without_teams_block(content),
+                ..Default::default()
+            }]
+        };
+        if crate::html::plain(&note).trim().is_empty() {
+            note.clear();
+        }
+        Ok(EventDetail {
+            attendees,
+            join_url,
+            note,
+        })
+    }
+
+    /// Answers an invitation: `accept`, `tentativelyaccept` or `decline`; the organizer gets the answer.
+    pub fn respond(&mut self, id: &str, action: &str) -> Result<()> {
+        let url = format!("{API}/events/{}/{action}", encode(id));
+        self.request("POST", &url, json!({}), Some(json!({"SendResponse": true})))?;
+        Ok(())
+    }
+
     pub fn mark_read(&mut self, id: &str) -> Result<()> {
         let url = format!("{API}/messages/{}", encode(id));
         self.request("PATCH", &url, json!({}), Some(json!({"IsRead": true})))?;
@@ -560,6 +884,30 @@ fn acquirer_script() -> String {
     format!("{}return acquire;}})", &FETCH[..call_at])
         .replace("__UNSEAL__", UNSEAL)
         .replace("__ASKS_FOR_SIGN_IN__", "() => false") // Teams-specific check, not on Outlook
+}
+
+/// The Teams join link in an invitation's HTML; Outlook leaves `OnlineMeetingUrl` empty for Teams meetings.
+fn teams_link(html: &str) -> Option<String> {
+    let start = html.find("https://teams.microsoft.com/l/meetup-join/")?;
+    let rest = &html[start..];
+    let end = rest.find(['"', '\'', '<', ' ']).unwrap_or(rest.len());
+    Some(rest[..end].replace("&amp;", "&"))
+}
+
+/// Teams puts its join details between two lines of underscores; the join button replaces them.
+fn without_teams_block(body: &str) -> String {
+    const LINE: &str = "________________";
+    let past_line =
+        |from: usize| from + body[from..].find(|c| c != '_').unwrap_or(body.len() - from);
+    let Some(start) = body.find(LINE) else {
+        return body.to_owned();
+    };
+    let after_first = past_line(start);
+    let end = match body[after_first..].find(LINE) {
+        Some(next) => past_line(after_first + next),
+        None => body.len(),
+    };
+    format!("{}{}", &body[..start], &body[end..])
 }
 
 fn recipients(addresses: &[String]) -> Vec<Value> {
@@ -666,6 +1014,72 @@ mod tests {
         assert_eq!(day_group(&at, day(2026, 12, 28)), "zo 20 dec");
         assert_eq!(day_group(&at, day(2027, 2, 1)), "zo 20 dec 2026");
         assert_eq!(long_time(&at, " · "), "zo 20 dec · 09:41");
+    }
+
+    #[test]
+    fn reads_rest_events() {
+        use chrono::Timelike;
+        rust_i18n::set_locale("nl");
+        let event: Event = serde_json::from_value(json!({
+            "Id": "e", "Subject": "Q1 review", "IsAllDay": false,
+            "Start": {"DateTime": "2026-12-21T09:00:00.0000000", "TimeZone": "UTC"},
+            "End": {"DateTime": "2026-12-21T10:30:00.0000000", "TimeZone": "UTC"},
+            "Location": {"DisplayName": "Zaal 2"}
+        }))
+        .unwrap();
+        let start = event.starts_at().unwrap();
+        assert_eq!(start.to_utc().hour(), 9);
+        assert_eq!(event.location(), "Zaal 2");
+        let all_day: Event = serde_json::from_value(json!({
+            "Id": "d", "IsAllDay": true,
+            "Start": {"DateTime": "2026-12-25T00:00:00.0000000"},
+            "End": {"DateTime": "2026-12-26T00:00:00.0000000"}
+        }))
+        .unwrap();
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        assert_eq!(all_day.day(), Some(day(2026, 12, 25)));
+        assert_eq!(all_day.time_range(), "Hele dag");
+        assert_eq!(monday_of(day(2026, 12, 20)), day(2026, 12, 14));
+        assert_eq!(monday_of(day(2026, 12, 21)), day(2026, 12, 21));
+        assert_eq!(all_day.last_day(), Some(day(2026, 12, 25)));
+        assert_eq!(
+            range_title(day(2026, 12, 21), day(2026, 12, 25)),
+            "21 – 25 december 2026"
+        );
+        assert_eq!(
+            range_title(day(2026, 12, 28), day(2027, 1, 1)),
+            "28 december – 1 januari 2027"
+        );
+        assert_eq!(
+            range_title(day(2026, 12, 21), day(2026, 12, 21)),
+            "21 december 2026"
+        );
+        assert_eq!(
+            teams_link(
+                r#"<a href="https://teams.microsoft.com/l/meetup-join/19%3a?a=1&amp;b=2">Join</a>"#
+            ),
+            Some("https://teams.microsoft.com/l/meetup-join/19%3a?a=1&b=2".into())
+        );
+        assert_eq!(
+            agenda_day(day(2026, 12, 21), day(2026, 12, 20)),
+            "Morgen · ma 21 dec"
+        );
+    }
+
+    #[test]
+    fn drops_the_teams_join_block() {
+        let line = "_".repeat(40);
+        let body = format!(
+            "<p>Agenda: demo</p><div>{line}</div><div>Microsoft Teams meeting<br>Join: https://teams</div><div>{line}</div><p>Thanks</p>"
+        );
+        let note = crate::html::plain(&crate::html::render(&without_teams_block(&body)));
+        assert!(
+            note.contains("Agenda: demo") && note.contains("Thanks"),
+            "{note}"
+        );
+        assert!(!note.contains("Teams") && !note.contains('_'), "{note}");
+        assert_eq!(without_teams_block(&format!("Hi {line} Join")), "Hi ");
+        assert_eq!(without_teams_block("plain"), "plain");
     }
 
     #[test]

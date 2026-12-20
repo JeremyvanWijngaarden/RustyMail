@@ -14,7 +14,12 @@ pub struct Colors {
     pub accent_soft: Color,
     pub on_accent: Color,
     pub sel: Color,
+    /// (background, text) per calendar, in the design's order: rust, blue, green, purple.
+    pub events: [(Color, Color); 4],
 }
+
+/// The calendar checkboxes in the sidebar, in the same order as `Colors::events`.
+pub const SWATCHES: [Color; 4] = [hex(0xC2541F), hex(0x2F6BC4), hex(0x2E8B57), hex(0x7A4FC9)];
 
 const fn hex(rgb: u32) -> Color {
     Color::from_rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
@@ -30,6 +35,12 @@ pub const LIGHT: Colors = Colors {
     accent_soft: hex(0xF8E6DC),
     on_accent: hex(0xFFFFFF),
     sel: hex(0xECE8E4),
+    events: [
+        (hex(0xF8E6DC), hex(0x8A3712)),
+        (hex(0xE2ECFA), hex(0x1F4A8A)),
+        (hex(0xE0F1E7), hex(0x1D5E3B)),
+        (hex(0xEDE5FA), hex(0x53308F)),
+    ],
 };
 
 pub const DARK: Colors = Colors {
@@ -42,6 +53,12 @@ pub const DARK: Colors = Colors {
     accent_soft: hex(0x3A2418),
     on_accent: hex(0x121316),
     sel: hex(0x22242A),
+    events: [
+        (hex(0x3A2418), hex(0xF3B48F)),
+        (hex(0x1C2A3F), hex(0xA9C6F2)),
+        (hex(0x1D3027), hex(0xA8DDBF)),
+        (hex(0x2C2240), hex(0xCDB8F2)),
+    ],
 };
 
 /// Inter and JetBrains Mono when installed; the system's sans and mono otherwise.
@@ -103,6 +120,80 @@ pub fn row_button(
             border: Border::default().rounded(radius),
             ..button::Style::default()
         }
+    }
+}
+
+/// A rail item: soft accent when chosen, like the design's Mail tile.
+pub fn rail_button(c: Colors, chosen: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let background = if chosen {
+            Some(Background::Color(c.accent_soft))
+        } else {
+            matches!(status, button::Status::Hovered | button::Status::Pressed)
+                .then_some(Background::Color(c.sel))
+        };
+        button::Style {
+            background,
+            text_color: c.muted,
+            border: Border::default().rounded(10),
+            ..button::Style::default()
+        }
+    }
+}
+
+/// A day in the small month: `fill` for today or the days on screen, a tint on hover otherwise.
+pub fn cell_button(
+    c: Colors,
+    fill: Option<Color>,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: fill.or(hovered.then_some(c.sel)).map(Background::Color),
+            text_color: c.text,
+            border: Border::default().rounded(6),
+            ..button::Style::default()
+        }
+    }
+}
+
+/// Day, Work week, Week: the chosen tab is a raised panel.
+pub fn tab_button(c: Colors, chosen: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, _| button::Style {
+        background: chosen.then_some(Background::Color(c.panel)),
+        text_color: if chosen { c.text } else { c.muted },
+        border: Border::default().rounded(6),
+        ..button::Style::default()
+    }
+}
+
+/// Accept, Maybe, Decline: the chosen answer is tinted.
+pub fn segment_button(c: Colors, chosen: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: (chosen || hovered).then_some(Background::Color(c.sel)),
+            text_color: c.text,
+            ..button::Style::default()
+        }
+    }
+}
+
+/// An event block in the grid, ringed in the accent when open.
+pub fn event_button(
+    c: Colors,
+    background: Color,
+    open: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, _| button::Style {
+        background: Some(Background::Color(background)),
+        text_color: c.text,
+        border: Border {
+            color: if open { c.accent } else { Color::TRANSPARENT },
+            width: 2.0,
+            radius: 6.0.into(),
+        },
+        ..button::Style::default()
     }
 }
 
@@ -223,6 +314,17 @@ pub mod icons {
     pub const FOLDER: &str =
         r#"<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>"#;
     pub const CHEVRON_RIGHT: &str = r#"<path d="m9 6 6 6-6 6"/>"#;
+    pub const CHEVRON_LEFT: &str = r#"<path d="m15 6-6 6 6 6"/>"#;
+    pub const CALENDAR: &str =
+        r#"<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18"/>"#;
+    pub const CLOCK: &str = r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#;
+    pub const PIN: &str = r#"<path d="M12 21s-7-6.2-7-11.5a7 7 0 0 1 14 0C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/>"#;
+    pub const PLUS: &str = r#"<path d="M12 5v14M5 12h14"/>"#;
+    pub const CHECK: &str = r#"<path d="m5 12 5 5 9-10"/>"#;
+    pub const REPEAT: &str = r#"<path d="M17 2l3 3-3 3"/><path d="M4 11V9a4 4 0 0 1 4-4h12"/><path d="M7 22l-3-3 3-3"/><path d="M20 13v2a4 4 0 0 1-4 4H4"/>"#;
+    pub const BELL: &str = r#"<path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4z"/><path d="M10 21h4"/>"#;
+    pub const VIDEO: &str =
+        r#"<rect x="3" y="6" width="13" height="12" rx="2"/><path d="m16 10 5-3v10l-5-3"/>"#;
     pub const CHEVRON_DOWN: &str = r#"<path d="m6 9 6 6 6-6"/>"#;
     pub const DOWNLOAD: &str =
         r#"<path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/>"#;
