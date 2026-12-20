@@ -128,6 +128,21 @@ enum Message {
     SearchResults(String, Result<Vec<Mail>, String>),
     ClearSearch,
     FocusSearch,
+    Archive,
+    Delete,
+    ToggleFlag,
+    /// A message left its folder (archived or deleted); `done` names what happened.
+    Moved {
+        mail: String,
+        folder: Option<String>,
+        was_unread: bool,
+        done: Result<&'static str, String>,
+    },
+    Flagged {
+        mail: String,
+        flagged: bool,
+        done: Result<(), String>,
+    },
     Folders(Result<Vec<Folder>, String>),
     SelectFolder(String),
     Mails(String, Result<Vec<Mail>, String>),
@@ -231,6 +246,86 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::FocusSearch => iced::widget::operation::focus(SEARCH_FIELD),
+        Message::Archive | Message::Delete => {
+            let (Some(session), Some(mail)) = (&app.session, app.open_mail()) else {
+                return Task::none();
+            };
+            let (destination, done) = match message {
+                Message::Archive => ("archive", "Gearchiveerd"),
+                _ => ("deleteditems", "Verwijderd"),
+            };
+            let (id, folder, was_unread) = (
+                mail.id.clone(),
+                mail.parent_folder_id.clone().or_else(|| app.folder.clone()),
+                !mail.is_read,
+            );
+            let mail_id = id.clone();
+            Task::perform(
+                session.run(move |outlook| outlook.move_to(&mail_id, destination)),
+                move |result| Message::Moved {
+                    mail: id.clone(),
+                    folder: folder.clone(),
+                    was_unread,
+                    done: result.map(|()| done),
+                },
+            )
+        }
+        Message::Moved {
+            mail,
+            folder,
+            was_unread,
+            done,
+        } => {
+            match done {
+                Ok(done) => {
+                    app.mails.retain(|known| known.id != mail);
+                    if app.open.as_ref() == Some(&mail) {
+                        app.open = None;
+                    }
+                    if was_unread
+                        && let Some(folder) = app
+                            .folders
+                            .iter_mut()
+                            .find(|known| Some(&known.id) == folder.as_ref())
+                    {
+                        folder.unread_item_count = folder.unread_item_count.saturating_sub(1);
+                    }
+                    app.status = done.into();
+                }
+                Err(error) => app.status = format!("Niet gelukt: {error}"),
+            }
+            Task::none()
+        }
+        Message::ToggleFlag => {
+            let (Some(session), Some(mail)) = (&app.session, app.open_mail()) else {
+                return Task::none();
+            };
+            let (id, flagged) = (mail.id.clone(), !mail.flagged());
+            let mail_id = id.clone();
+            Task::perform(
+                session.run(move |outlook| outlook.set_flag(&mail_id, flagged)),
+                move |done| Message::Flagged {
+                    mail: id.clone(),
+                    flagged,
+                    done,
+                },
+            )
+        }
+        Message::Flagged {
+            mail,
+            flagged,
+            done,
+        } => {
+            match done {
+                Ok(()) => {
+                    if let Some(mail) = app.mails.iter_mut().find(|known| known.id == mail) {
+                        mail.set_flagged(flagged);
+                    }
+                }
+                Err(error) => app.status = format!("Markeren mislukt: {error}"),
+            }
+            Task::none()
+        }
         Message::ThemeMode(mode) => {
             app.dark = mode == iced::theme::Mode::Dark;
             Task::none()
@@ -877,12 +972,18 @@ fn mail_row(mail: &Mail, selected: bool, time: String, c: Colors) -> Element<'_,
     } else {
         space().width(0).into()
     };
+    let flag: Element<'_, Message> = if mail.flagged() {
+        icon(icons::FLAG, 13.0, c.accent)
+    } else {
+        space().width(0).into()
+    };
     let top = row![
         text(style::clip(mail.sender(), 32))
             .font(strong)
             .wrapping(text::Wrapping::None),
         space::horizontal(),
         attachment,
+        flag,
         text(time)
             .size(11)
             .font(MONO)
@@ -944,6 +1045,20 @@ fn reading_view<'a>(app: &'a App, mail: &'a Mail, c: Colors) -> Element<'a, Mess
             Some(Message::Respond(Respond::Forward)),
             c
         ),
+        container(rule::vertical(1).style(style::line(c))).height(20),
+        icon_button(icons::ARCHIVE, "Archiveren", Some(Message::Archive), c),
+        tinted_icon_button(
+            icons::FLAG,
+            if mail.flagged() {
+                "Markering opheffen"
+            } else {
+                "Markeren"
+            },
+            Some(Message::ToggleFlag),
+            c,
+            if mail.flagged() { c.accent } else { c.muted },
+        ),
+        icon_button(icons::TRASH, "Verwijderen", Some(Message::Delete), c),
         space::horizontal(),
         outline_button(
             icons::EXTERNAL,
@@ -1033,8 +1148,18 @@ fn icon_button<'a>(
     on_press: Option<Message>,
     c: Colors,
 ) -> Element<'a, Message> {
+    tinted_icon_button(paths, label, on_press, c, c.muted)
+}
+
+fn tinted_icon_button<'a>(
+    paths: &'static str,
+    label: &'a str,
+    on_press: Option<Message>,
+    c: Colors,
+    tint: iced::Color,
+) -> Element<'a, Message> {
     tooltip(
-        button(icon(paths, 18.0, c.muted))
+        button(icon(paths, 18.0, tint))
             .width(30)
             .height(30)
             .padding(6)

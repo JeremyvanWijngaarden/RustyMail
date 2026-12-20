@@ -230,6 +230,7 @@ pub mod icons {
     pub const REPLY_ALL: &str =
         r#"<path d="M11 8l-4 4 4 4"/><path d="M7 8l-4 4 4 4"/><path d="M7 12h8a5 5 0 0 1 5 5v1"/>"#;
     pub const FORWARD: &str = r#"<path d="M14 8l5 4-5 4"/><path d="M19 12h-9a5 5 0 0 0-5 5v1"/>"#;
+    pub const FLAG: &str = r#"<path d="M5 21V4M5 4h11l-2 4 2 4H5"/>"#;
     pub const SEARCH: &str = r#"<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>"#;
     pub const MINIMIZE: &str = r#"<path d="M6 12h12"/>"#;
     pub const MAXIMIZE: &str = r#"<rect x="6" y="6" width="12" height="12" rx="1.5"/>"#;

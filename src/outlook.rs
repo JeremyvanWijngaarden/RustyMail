@@ -76,11 +76,19 @@ pub struct Mail {
     /// The folder it is in; search results come from all folders.
     #[serde(default)]
     pub parent_folder_id: Option<String>,
+    #[serde(default)]
+    flag: Option<Flag>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Flag {
+    flag_status: String,
 }
 
 /// The fields the message list shows.
 const LIST_FIELDS: &str =
-    "Subject,From,ReceivedDateTime,IsRead,BodyPreview,HasAttachments,ParentFolderId";
+    "Subject,From,ReceivedDateTime,IsRead,BodyPreview,HasAttachments,ParentFolderId,Flag";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -118,6 +126,19 @@ impl Mail {
     /// The first words of the body, as Outlook gives them for the message list.
     pub fn preview(&self) -> &str {
         self.body_preview.as_deref().unwrap_or_default()
+    }
+
+    pub fn flagged(&self) -> bool {
+        self.flag
+            .as_ref()
+            .is_some_and(|flag| flag.flag_status == "Flagged")
+    }
+
+    pub fn set_flagged(&mut self, flagged: bool) {
+        let status = if flagged { "Flagged" } else { "NotFlagged" };
+        self.flag = Some(Flag {
+            flag_status: status.into(),
+        });
     }
 
     pub fn received_at(&self) -> Option<DateTime<Local>> {
@@ -354,6 +375,22 @@ impl Outlook {
         Ok(())
     }
 
+    /// Moves a message to another folder: an id, or a well-known name like `archive` or `deleteditems`.
+    pub fn move_to(&mut self, id: &str, destination: &str) -> Result<()> {
+        let url = format!("{API}/messages/{}/move", encode(id));
+        let body = json!({"DestinationId": destination});
+        self.request("POST", &url, json!({}), Some(body))?;
+        Ok(())
+    }
+
+    pub fn set_flag(&mut self, id: &str, flagged: bool) -> Result<()> {
+        let url = format!("{API}/messages/{}", encode(id));
+        let status = if flagged { "Flagged" } else { "NotFlagged" };
+        let body = json!({"Flag": {"FlagStatus": status}});
+        self.request("PATCH", &url, json!({}), Some(body))?;
+        Ok(())
+    }
+
     pub fn mark_read(&mut self, id: &str) -> Result<()> {
         let url = format!("{API}/messages/{}", encode(id));
         self.request("PATCH", &url, json!({}), Some(json!({"IsRead": true})))?;
@@ -530,6 +567,7 @@ mod tests {
     fn reads_rest_messages() {
         let mail: Mail = serde_json::from_value(json!({
             "Id": "x", "Subject": null, "IsRead": false, "ReceivedDateTime": "2026-12-20T00:00:26Z",
+            "Flag": {"FlagStatus": "Flagged"},
             "From": {"EmailAddress": {"Name": null, "Address": "hans@example.com"}}
         }))
         .unwrap();
@@ -538,6 +576,10 @@ mod tests {
             ("(geen onderwerp)", "hans@example.com")
         );
         assert!(mail.received_at().is_some());
+        let mut mail = mail;
+        assert!(mail.flagged());
+        mail.set_flagged(false);
+        assert!(!mail.flagged());
         assert!(is_login_page(
             "https://login.microsoftonline.com/common/oauth2"
         ));
