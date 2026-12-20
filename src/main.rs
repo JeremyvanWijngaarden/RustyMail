@@ -8,11 +8,13 @@ use iced::widget::{
     button, column, container, rich_text, row, rule, scrollable, span, text, text_editor,
     text_input,
 };
-use iced::{Element, Font, Length, Task, font};
+use iced::{Element, Font, Length, Subscription, Task, font};
 
 use outlook::{Folder, Mail, MailBody, Outlook};
 
 const FOLDER_SIZE: usize = 50;
+/// shortcut: polls; Outlook Web's own push channel would be instant but is undocumented.
+const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The Outlook session, shared with the worker threads that call it.
 #[derive(Debug, Clone)]
@@ -64,6 +66,8 @@ struct Compose {
 #[derive(Default)]
 struct App {
     compose: Option<Compose>,
+    /// A background refresh is under way; the next tick skips.
+    refreshing: bool,
     session: Option<Session>,
     status: String,
     folders: Vec<Folder>,
@@ -93,6 +97,8 @@ enum Message {
     Open(String),
     Body(String, Result<MailBody, String>),
     OpenLink(String),
+    Tick,
+    Refreshed(String, Result<(Vec<Folder>, Vec<Mail>), String>),
     OpenInBrowser,
     MarkedRead {
         folder: String,
@@ -154,6 +160,43 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 session.run(move |outlook| outlook.messages(&folder, FOLDER_SIZE)),
                 move |mails| Message::Mails(id.clone(), mails),
             )
+        }
+        Message::Tick => {
+            let (Some(session), Some(folder), false) = (&app.session, &app.folder, app.refreshing)
+            else {
+                return Task::none();
+            };
+            app.refreshing = true;
+            let (id, folder) = (folder.clone(), folder.clone());
+            Task::perform(
+                session.run(move |outlook| {
+                    Ok((outlook.folders()?, outlook.messages(&id, FOLDER_SIZE)?))
+                }),
+                move |result| Message::Refreshed(folder.clone(), result),
+            )
+        }
+        Message::Refreshed(folder, result) => {
+            app.refreshing = false;
+            match result {
+                Ok((folders, mails)) => {
+                    app.folders = folders;
+                    // The user may have switched folders meanwhile; then only the counts are new.
+                    if app.folder.as_ref() == Some(&folder) {
+                        let new = mails
+                            .iter()
+                            .filter(|mail| !app.mails.iter().any(|known| known.id == mail.id))
+                            .count();
+                        app.mails = mails;
+                        match new {
+                            0 => {}
+                            1 => app.status = "1 nieuw bericht".into(),
+                            new => app.status = format!("{new} nieuwe berichten"),
+                        }
+                    }
+                }
+                Err(error) => app.status = format!("Vernieuwen mislukt: {error}"),
+            }
+            Task::none()
         }
         Message::Mails(folder, mails) => {
             if app.folder.as_ref() == Some(&folder) {
@@ -554,8 +597,16 @@ fn compose_view(compose: &Compose) -> Element<'_, Message> {
     .into()
 }
 
+fn subscription(app: &App) -> Subscription<Message> {
+    match app.session {
+        Some(_) => iced::time::every(REFRESH_EVERY).map(|_| Message::Tick),
+        None => Subscription::none(),
+    }
+}
+
 fn main() -> iced::Result {
     iced::application(boot, update, view)
+        .subscription(subscription)
         .title("RustyMail")
         .window_size((1100.0, 700.0))
         .run()
