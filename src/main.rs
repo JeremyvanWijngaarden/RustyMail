@@ -203,6 +203,8 @@ struct App {
     pdf: Option<Pdf>,
     /// The rail shows the calendar instead of mail.
     calendar: bool,
+    /// The settings panel is open over the rail.
+    settings: bool,
     /// The day the calendar is on; the grid shows it or its week.
     day: chrono::NaiveDate,
     range: calendar::Range,
@@ -356,6 +358,8 @@ enum Message {
     Discard,
     /// The rail: `true` for the calendar, `false` for mail.
     ShowCalendar(bool),
+    ToggleSettings,
+    ClearCache,
     Calendars(Result<Vec<Calendar>, String>),
     /// Puts the calendar on this day, and its week.
     GoTo(chrono::NaiveDate),
@@ -1128,6 +1132,17 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             app.status = t!("status.mark_read_failed", error = error).into();
             Task::none()
         }
+        Message::ToggleSettings => {
+            app.settings = !app.settings;
+            Task::none()
+        }
+        Message::ClearCache => {
+            app.status = match cache::clear() {
+                Ok(()) => t!("settings.cache_cleared").into(),
+                Err(error) => t!("settings.cache_clear_failed", error = error).into(),
+            };
+            Task::none()
+        }
         Message::ShowCalendar(calendar) => {
             app.calendar = calendar;
             if !calendar {
@@ -1551,6 +1566,11 @@ fn view(app: &App) -> Element<'_, Message> {
         offer_view(&app.offer, c),
         row![rail_view(app, c), vline(), panes.height(Length::Fill)].height(Length::Fill),
     ];
+    let content: Element<'_, Message> = if app.settings {
+        stack![content, settings_view(c)].into()
+    } else {
+        content.into()
+    };
     match app
         .draft
         .as_ref()
@@ -1559,6 +1579,47 @@ fn view(app: &App) -> Element<'_, Message> {
         Some(draft) => stack![content, resize_edges(), calendar::dialog(app, draft, c)].into(),
         None => stack![content, resize_edges()].into(),
     }
+}
+
+/// A small panel beside the rail's settings button.
+fn settings_view<'a>(c: Colors) -> Element<'a, Message> {
+    let panel = container(
+        column![
+            row![
+                text(t!("settings.title"))
+                    .size(14)
+                    .font(weight(SANS, font::Weight::Bold)),
+                space::horizontal(),
+                icon_button(
+                    icons::CLOSE,
+                    t!("settings.close"),
+                    Some(Message::ToggleSettings),
+                    c
+                ),
+            ]
+            .align_y(Alignment::Center),
+            text(t!("settings.cache_hint")).size(12).color(c.muted),
+            button(
+                container(
+                    text(t!("settings.clear_cache")).font(weight(SANS, font::Weight::Semibold))
+                )
+                .center_y(Length::Fill),
+            )
+            .height(28)
+            .padding([0, 12])
+            .style(style::outline_button(c))
+            .on_press(Message::ClearCache),
+        ]
+        .spacing(10),
+    )
+    .width(300)
+    .padding(14)
+    .style(style::floating(c, c.panel, 10.0));
+    container(panel)
+        .height(Length::Fill)
+        .align_bottom(Length::Fill)
+        .padding(Padding::ZERO.left(64.0).bottom(10.0))
+        .into()
 }
 
 fn pane_fill<'a>(content: Element<'a, Message>, c: Colors) -> Element<'a, Message> {
@@ -1632,8 +1693,27 @@ fn rail_view(app: &App, c: Colors) -> Element<'_, Message> {
         column![
             item(icons::MAIL, t!("rail.mail"), false, unread),
             item(icons::CALENDAR, t!("rail.calendar"), true, 0),
+            space::vertical(),
+            tooltip(
+                button(
+                    container(icon(
+                        icons::SETTINGS,
+                        20.0,
+                        if app.settings { c.accent } else { c.muted }
+                    ))
+                    .center(Length::Fill)
+                )
+                .width(48)
+                .height(44)
+                .padding(0)
+                .style(style::rail_button(c, app.settings))
+                .on_press(Message::ToggleSettings),
+                text(t!("settings.title")).size(12),
+                tooltip::Position::Right,
+            ),
         ]
         .spacing(4)
+        .height(Length::Fill)
         .width(Length::Fill)
         .align_x(Alignment::Center),
     )

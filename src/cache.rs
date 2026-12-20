@@ -58,6 +58,14 @@ fn save<T: Serialize + ?Sized>(path: Option<PathBuf>, value: &T) {
         .and_then(|()| fs::rename(&staged, &path));
 }
 
+/// Removes everything cached; the next load and refresh fill it again.
+pub fn clear() -> std::io::Result<()> {
+    match dir().map(fs::remove_dir_all) {
+        Some(Err(error)) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
 pub fn folders() -> Vec<Folder> {
     load(dir().map(|dir| dir.join("folders.json"))).unwrap_or_default()
 }
