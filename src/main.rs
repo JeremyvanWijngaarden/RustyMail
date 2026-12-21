@@ -17,7 +17,7 @@ use rust_i18n::t;
 
 use iced::widget::{
     button, column, container, image, mouse_area, rich_text, row, rule, scrollable, space, span,
-    stack, text, text_editor, text_input, toggler, tooltip,
+    stack, text, text_editor, text_input, tooltip,
 };
 use iced::window::{self, Direction};
 use iced::{Alignment, Element, Font, Length, Padding, Subscription, Task, font};
@@ -205,8 +205,13 @@ struct App {
     pdf: Option<Pdf>,
     /// The rail shows the calendar instead of mail.
     calendar: bool,
-    /// The settings panel is open over the rail.
+    /// The settings dialog is open over the app.
     settings: bool,
+    settings_section: settings::Section,
+    /// When the last refresh came back.
+    synced: Option<chrono::DateTime<chrono::Local>>,
+    /// The cache's size, measured when the settings open and after clearing it.
+    cache_bytes: u64,
     prefs: settings::Settings,
     /// Arrival time of the newest inbox message already notified about; None until counted.
     seen: Option<String>,
@@ -254,7 +259,11 @@ struct Pdf {
 
 impl App {
     fn colors(&self) -> Colors {
-        if self.dark { style::DARK } else { style::LIGHT }
+        if self.prefs.theme.dark(self.dark) {
+            style::DARK
+        } else {
+            style::LIGHT
+        }
     }
 
     /// The chips a recipient field edits: the open mail's, or the new event's attendees.
@@ -375,6 +384,11 @@ enum Message {
     /// The rail: `true` for the calendar, `false` for mail.
     ShowCalendar(bool),
     ToggleSettings,
+    SettingsSection(settings::Section),
+    SetTheme(settings::Theme),
+    OpenProject,
+    /// Swallows a click, such as one on the settings dialog that must not reach its backdrop.
+    Noop,
     ClearCache,
     Calendars(Result<Vec<Calendar>, String>),
     /// Puts the calendar on this day, and its week.
@@ -584,6 +598,10 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::ClearSearch => {
+            if app.settings {
+                app.settings = false;
+                return Task::none();
+            }
             // Esc closes a new event or a drag before it touches the search.
             if app.draft.take().is_some()
                 || app.drag.take().is_some()
@@ -804,6 +822,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             let mut notify_task = Task::none();
             match result {
                 Ok((folders, mails, arrived, unread)) => {
+                    app.synced = Some(chrono::Local::now());
                     cache::save_folders(&folders);
                     app.folders = folders;
                     notify_task = Task::batch([
@@ -1222,13 +1241,35 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::ToggleSettings => {
             app.settings = !app.settings;
+            if app.settings {
+                app.cache_bytes = cache::size();
+            }
             Task::none()
         }
+        Message::SettingsSection(section) => {
+            app.settings_section = section;
+            Task::none()
+        }
+        Message::SetTheme(theme) => {
+            app.prefs.theme = theme;
+            settings::save(&app.prefs);
+            Task::none()
+        }
+        Message::OpenProject => {
+            if let Err(error) =
+                open_externally("https://github.com/JeremyvanWijngaarden/RustyMail".as_ref())
+            {
+                app.status = t!("status.error", error = error).into();
+            }
+            Task::none()
+        }
+        Message::Noop => Task::none(),
         Message::ClearCache => {
             app.status = match cache::clear() {
                 Ok(()) => t!("settings.cache_cleared").into(),
                 Err(error) => t!("settings.cache_clear_failed", error = error).into(),
             };
+            app.cache_bytes = cache::size();
             Task::none()
         }
         Message::ShowCalendar(calendar) => {
@@ -1655,7 +1696,7 @@ fn view(app: &App) -> Element<'_, Message> {
         row![rail_view(app, c), vline(), panes.height(Length::Fill)].height(Length::Fill),
     ];
     let content: Element<'_, Message> = if app.settings {
-        stack![content, settings_view(app.prefs, c)].into()
+        stack![content, settings::dialog(app, c)].into()
     } else {
         content.into()
     };
@@ -1667,57 +1708,6 @@ fn view(app: &App) -> Element<'_, Message> {
         Some(draft) => stack![content, resize_edges(), calendar::dialog(app, draft, c)].into(),
         None => stack![content, resize_edges()].into(),
     }
-}
-
-/// A small panel beside the rail's settings button.
-fn settings_view<'a>(prefs: settings::Settings, c: Colors) -> Element<'a, Message> {
-    let panel = container(
-        column![
-            row![
-                text(t!("settings.title"))
-                    .size(14)
-                    .font(weight(SANS, font::Weight::Bold)),
-                space::horizontal(),
-                icon_button(
-                    icons::CLOSE,
-                    t!("settings.close"),
-                    Some(Message::ToggleSettings),
-                    c
-                ),
-            ]
-            .align_y(Alignment::Center),
-            row![
-                text(t!("settings.notifications")).size(13),
-                space::horizontal(),
-                toggler(prefs.notifications)
-                    .on_toggle(Message::SetNotifications)
-                    .size(22)
-                    .style(style::switch(c)),
-            ]
-            .align_y(Alignment::Center),
-            rule::horizontal(1).style(style::line(c)),
-            text(t!("settings.cache_hint")).size(12).color(c.muted),
-            button(
-                container(
-                    text(t!("settings.clear_cache")).font(weight(SANS, font::Weight::Semibold))
-                )
-                .center_y(Length::Fill),
-            )
-            .height(28)
-            .padding([0, 12])
-            .style(style::outline_button(c))
-            .on_press(Message::ClearCache),
-        ]
-        .spacing(10),
-    )
-    .width(300)
-    .padding(14)
-    .style(style::floating(c, c.panel, 10.0));
-    container(panel)
-        .height(Length::Fill)
-        .align_bottom(Length::Fill)
-        .padding(Padding::ZERO.left(64.0).bottom(10.0))
-        .into()
 }
 
 fn pane_fill<'a>(content: Element<'a, Message>, c: Colors) -> Element<'a, Message> {
@@ -3119,6 +3109,7 @@ fn shortcut(event: iced::keyboard::Event) -> Option<Message> {
     };
     match key.as_ref() {
         Key::Character("k") if modifiers.command() => Some(Message::FocusSearch),
+        Key::Character(",") if modifiers.command() => Some(Message::ToggleSettings),
         Key::Named(Named::Enter) if modifiers.command() => Some(Message::SaveDraft),
         Key::Named(Named::Escape) => Some(Message::ClearSearch),
         _ => None,
@@ -3146,7 +3137,7 @@ fn main() -> iced::Result {
             default_text_size: 13.into(),
             ..iced::Settings::default()
         })
-        .theme(|app: &App| style::theme(app.dark))
+        .theme(|app: &App| style::theme(app.prefs.theme.dark(app.dark)))
         .window(iced::window::Settings {
             // Rail, calendar sidebar, the grid's toolbar and the event panel all fit from here;
             // narrower, the toolbar would have to cut the date or the tabs.
