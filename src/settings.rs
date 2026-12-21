@@ -5,7 +5,8 @@
 use std::borrow::Cow;
 
 use iced::widget::{
-    button, column, container, mouse_area, row, rule, scrollable, space, stack, text, toggler,
+    button, column, container, mouse_area, row, rule, scrollable, space, stack, text, text_input,
+    toggler,
 };
 use iced::{Alignment, Element, Length, Padding, font};
 use rust_i18n::t;
@@ -14,12 +15,16 @@ use serde::{Deserialize, Serialize};
 use crate::style::{self, Colors, MONO, SANS, icon, icons, weight};
 use crate::{App, Message, update};
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// A desktop notification for new unread mail in the inbox.
     pub notifications: bool,
     pub theme: Theme,
+    /// External images load without asking; they tell the sender the mail was opened.
+    pub load_images: bool,
+    /// Addresses of shared mailboxes shown below the user's own folders.
+    pub shared: Vec<String>,
 }
 
 impl Default for Settings {
@@ -27,6 +32,8 @@ impl Default for Settings {
         Self {
             notifications: true,
             theme: Theme::System,
+            load_images: false,
+            shared: Vec::new(),
         }
     }
 }
@@ -184,11 +191,24 @@ fn section(app: &App, c: Colors) -> Element<'_, Message> {
     {
         Section::General => (
             t!("settings.general"),
-            vec![group(
-                t!("settings.appearance"),
-                vec![theme_picker(app.prefs.theme, c)],
-                c,
-            )],
+            vec![
+                group(
+                    t!("settings.appearance"),
+                    vec![theme_picker(app.prefs.theme, c)],
+                    c,
+                ),
+                group(t!("settings.shared"), shared(app, c), c),
+                group(
+                    t!("settings.reading"),
+                    vec![setting(
+                        t!("settings.load_images"),
+                        t!("settings.load_images_hint"),
+                        switch(app.prefs.load_images, Message::SetLoadImages, c),
+                        c,
+                    )],
+                    c,
+                ),
+            ],
         ),
         Section::Notifications => (
             t!("settings.notifications_section"),
@@ -266,6 +286,61 @@ fn setting<'a>(
     .align_y(Alignment::Center)
     .padding([12, 0])
     .into()
+}
+
+/// The shared mailboxes, each with a remove button, and a field to add one.
+fn shared(app: &App, c: Colors) -> Vec<Element<'_, Message>> {
+    let mut rows: Vec<Element<'_, Message>> = app
+        .prefs
+        .shared
+        .iter()
+        .map(|address| {
+            row![
+                icon(icons::MAIL, 16.0, c.muted),
+                text(address).color(c.text).width(Length::Fill),
+                secondary(
+                    t!("settings.shared_remove"),
+                    Some(icons::TRASH),
+                    Message::RemoveShared(address.clone()),
+                    c
+                ),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .padding([10, 0])
+            .into()
+        })
+        .collect();
+    rows.push(
+        row![
+            container(
+                text_input(&t!("settings.shared_placeholder"), &app.shared_typing)
+                    .on_input(Message::SharedTyping)
+                    .on_submit(Message::AddShared)
+                    .style(style::bare_input(c))
+            )
+            .width(Length::Fill)
+            .padding([2, 8])
+            .style(style::boxed(c.panel2, c, 6.0)),
+            secondary(
+                t!("settings.shared_add"),
+                Some(icons::PLUS),
+                Message::AddShared,
+                c
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .padding([12, 0])
+        .into(),
+    );
+    rows.push(
+        text(t!("settings.shared_hint"))
+            .size(12)
+            .color(c.muted)
+            .into(),
+    );
+    rows
 }
 
 fn switch<'a>(on: bool, set: fn(bool) -> Message, c: Colors) -> Element<'a, Message> {

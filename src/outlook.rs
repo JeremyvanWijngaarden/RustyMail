@@ -21,7 +21,14 @@ const OUTLOOK_HOSTS: [&str; 3] = [
     "outlook.office.com",
     "outlook.office365.com",
 ];
+/// Every URL the token may go to starts with this (see `request`).
+const ROOT: &str = "https://outlook.office.com/";
 const API: &str = "https://outlook.office.com/api/v2.0/me";
+const AUTODISCOVER: &str = "https://outlook.office.com/autodiscover/autodiscover.xml";
+const USERS: &str = "https://outlook.office.com/api/v2.0/users";
+/// Between a shared mailbox's address and an id of Outlook's, which never holds it:
+/// "team@firma.nl|AAMkAG…" is a folder or message in that mailbox, a bare id one in the user's own.
+const SHARED: char = '|';
 const FOLDER_SELECT: &str = "$select=DisplayName,UnreadItemCount,ChildFolderCount";
 const SIGN_IN_WAIT: Duration = Duration::from_secs(600);
 /// How long a hidden browser may take to show the mailbox with the saved session.
@@ -66,6 +73,8 @@ pub struct Attachment {
     pub size: u64,
     #[serde(default)]
     is_inline: bool,
+    #[serde(default)]
+    content_type: Option<String>,
 }
 
 impl Attachment {
@@ -91,6 +100,33 @@ pub struct Folder {
     /// How deep it is nested; top-level folders are 0. Outlook never sends it; the cache keeps it.
     #[serde(default)]
     pub depth: usize,
+}
+
+impl Folder {
+    /// The heading of a shared mailbox, named after it: it holds the mailbox's folders but no mail.
+    pub fn is_shared_root(&self) -> bool {
+        self.id.ends_with(SHARED)
+    }
+
+    /// The depth of the mailbox's own top-level folders: 1 under a shared mailbox's heading.
+    pub fn top_depth(&self) -> usize {
+        usize::from(self.id.contains(SHARED))
+    }
+}
+
+/// The API root for an id, and the id as Outlook knows it.
+fn route(id: &str) -> (String, &str) {
+    match id.split_once(SHARED) {
+        Some((mailbox, id)) => (format!("{USERS}/{}", encode(mailbox)), id),
+        None => (API.to_owned(), id),
+    }
+}
+
+/// Gives an id of a shared mailbox its address, so later calls reach that mailbox.
+fn tag(mailbox: Option<&str>, id: &mut String) {
+    if let Some(mailbox) = mailbox {
+        *id = format!("{mailbox}{SHARED}{id}");
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -564,6 +600,8 @@ pub struct Outlook {
     cdp: Cdp,
     session: String,
     fetch_script: String,
+    /// The shared mailboxes Exchange maps to the user, asked once per session.
+    mapped: Option<Vec<String>>,
 }
 
 impl Outlook {
@@ -594,6 +632,7 @@ impl Outlook {
             cdp,
             session,
             fetch_script,
+            mapped: None,
         };
         outlook.wait_until_ready()?;
         Ok(outlook)
@@ -622,8 +661,10 @@ impl Outlook {
         headers: Value,
         body: Option<Value>,
     ) -> Result<Value> {
-        // The token may only go to the Outlook API.
-        assert!(url.starts_with(API), "not an Outlook API URL: {url}");
+        // The token may only go to the Outlook API. An error, not a panic: that would wreck the session.
+        if !(url.starts_with(&format!("{ROOT}api/v2.0/")) || url == AUTODISCOVER) {
+            return Err(format!("not an Outlook API URL: {url}").into());
+        }
         let request =
             json!({"method": method, "url": url, "headers": headers, "body": body}).to_string();
         let mut answer = self.cdp.evaluate(
@@ -645,23 +686,95 @@ impl Outlook {
         }
     }
 
-    /// All mail folders, the inbox first, each followed by its subfolders.
-    pub fn folders(&mut self) -> Result<Vec<Folder>> {
+    /// All mail folders, the inbox first, each followed by its subfolders; then per shared
+    /// mailbox its inbox, named after it, with its other folders beneath it.
+    pub fn folders(&mut self, shared: &[String]) -> Result<Vec<Folder>> {
+        let mut folders = self.mailbox_folders(None, 0)?;
+        if self.mapped.is_none() {
+            // Best effort: without an answer only the mailboxes from the settings show.
+            self.mapped = Some(self.automapped().unwrap_or_default());
+        }
+        let mut shared = shared.to_vec();
+        for mailbox in self.mapped.clone().unwrap_or_default() {
+            if !shared.contains(&mailbox) {
+                shared.push(mailbox);
+            }
+        }
+        for mailbox in &shared {
+            let folder = |id: String, display_name: String, depth| Folder {
+                id,
+                display_name,
+                unread_item_count: 0,
+                child_folder_count: 0,
+                depth,
+            };
+            folders.push(folder(format!("{mailbox}{SHARED}"), mailbox.clone(), 0));
+            match self.mailbox_folders(Some(mailbox), 1) {
+                Ok(found) => folders.extend(found),
+                // No access, or a typo: the inbox stays, and opening it shows Outlook's error.
+                Err(_) => folders.push(folder(
+                    format!("{mailbox}{SHARED}inbox"),
+                    t!("folder.inbox").into(),
+                    1,
+                )),
+            }
+        }
+        Ok(folders)
+    }
+
+    /// The shared mailboxes Outlook opens by itself (automapping, with full access), as Outlook
+    /// for Windows learns them: Autodiscover's AlternativeMailbox entries.
+    fn automapped(&mut self) -> Result<Vec<String>> {
+        let me = self.request(
+            "GET",
+            &format!("{API}?$select=EmailAddress"),
+            json!({}),
+            None,
+        )?;
+        let me = me["EmailAddress"]
+            .as_str()
+            .ok_or("no address of the user")?
+            .to_owned();
+        let request = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+             <Autodiscover xmlns=\"http://schemas.microsoft.com/exchange/autodiscover/outlook/requestschema/2006\">\
+             <Request><EMailAddress>{}</EMailAddress>\
+             <AcceptableResponseSchema>http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a</AcceptableResponseSchema>\
+             </Request></Autodiscover>",
+            text_to_html(&me)
+        );
+        let answer = self.request(
+            "POST",
+            AUTODISCOVER,
+            json!({"Accept": "text/xml", "X-AnchorMailbox": me}),
+            Some(Value::String(request)),
+        )?;
+        Ok(alternative_mailboxes(answer.as_str().unwrap_or_default()))
+    }
+
+    /// One mailbox's folders at `depth`, the inbox first, each followed by its subfolders.
+    fn mailbox_folders(&mut self, mailbox: Option<&str>, depth: usize) -> Result<Vec<Folder>> {
+        let api = mailbox.map_or(API.to_owned(), |mailbox| {
+            format!("{USERS}/{}", encode(mailbox))
+        });
         let inbox: Folder = serde_json::from_value(self.request(
             "GET",
-            &format!("{API}/mailfolders/inbox?{FOLDER_SELECT}"),
+            &format!("{api}/mailfolders/inbox?{FOLDER_SELECT}"),
             json!({}),
             None,
         )?)?;
-        let url = format!("{API}/mailfolders?$top=100&{FOLDER_SELECT}");
+        let url = format!("{api}/mailfolders?$top=100&{FOLDER_SELECT}");
         let mut top =
             serde_json::from_value::<Page<Folder>>(self.request("GET", &url, json!({}), None)?)?
                 .value;
         top.retain(|folder| folder.id != inbox.id);
-        top.insert(0, inbox);
         let mut folders = Vec::new();
+        self.push_with_children(&api, inbox, depth, &mut folders)?;
         for folder in top {
-            self.push_with_children(folder, 0, &mut folders)?;
+            self.push_with_children(&api, folder, depth, &mut folders)?;
+        }
+        for folder in &mut folders {
+            tag(mailbox, &mut folder.id);
         }
         Ok(folders)
     }
@@ -669,6 +782,7 @@ impl Outlook {
     /// One request per folder that has subfolders; folders without any cost nothing.
     fn push_with_children(
         &mut self,
+        api: &str,
         mut folder: Folder,
         depth: usize,
         folders: &mut Vec<Folder>,
@@ -676,7 +790,7 @@ impl Outlook {
         folder.depth = depth;
         let children = (folder.child_folder_count > 0).then(|| {
             format!(
-                "{API}/mailfolders/{}/childfolders?$top=100&{FOLDER_SELECT}",
+                "{api}/mailfolders/{}/childfolders?$top=100&{FOLDER_SELECT}",
                 encode(&folder.id)
             )
         });
@@ -685,7 +799,7 @@ impl Outlook {
             let page: Page<Folder> =
                 serde_json::from_value(self.request("GET", &url, json!({}), None)?)?;
             for child in page.value {
-                self.push_with_children(child, depth + 1, folders)?;
+                self.push_with_children(api, child, depth + 1, folders)?;
             }
         }
         Ok(())
@@ -693,14 +807,26 @@ impl Outlook {
 
     /// The folder's messages newest first, `skip` of them left out: page by page while scrolling.
     pub fn messages(&mut self, folder_id: &str, skip: usize, count: usize) -> Result<Vec<Mail>> {
+        let (api, id) = route(folder_id);
         let url = format!(
-            "{API}/mailfolders/{}/messages?$top={count}&$skip={skip}&$select={LIST_FIELDS}&$orderby=ReceivedDateTime%20desc",
-            encode(folder_id)
+            "{api}/mailfolders/{}/messages?$top={count}&$skip={skip}&$select={LIST_FIELDS}&$orderby=ReceivedDateTime%20desc",
+            encode(id)
         );
-        Ok(
-            serde_json::from_value::<Page<Mail>>(self.request("GET", &url, json!({}), None)?)?
-                .value,
-        )
+        self.mails(folder_id, &url)
+    }
+
+    /// The list at `url`, its ids tagged with the mailbox of `folder_id`.
+    fn mails(&mut self, folder_id: &str, url: &str) -> Result<Vec<Mail>> {
+        let mailbox = folder_id.split_once(SHARED).map(|(mailbox, _)| mailbox);
+        let mut mails =
+            serde_json::from_value::<Page<Mail>>(self.request("GET", url, json!({}), None)?)?.value;
+        for mail in &mut mails {
+            tag(mailbox, &mut mail.id);
+            if let Some(folder) = &mut mail.parent_folder_id {
+                tag(mailbox, folder);
+            }
+        }
+        Ok(mails)
     }
 
     /// The folder's messages received after `since`, newest first, at most 10; without `since`
@@ -713,14 +839,12 @@ impl Outlook {
             ),
             None => (1, String::new()),
         };
+        let (api, id) = route(folder_id);
         let url = format!(
-            "{API}/mailfolders/{}/messages?$top={top}{filter}&$select={LIST_FIELDS}&$orderby=ReceivedDateTime%20desc",
-            encode(folder_id)
+            "{api}/mailfolders/{}/messages?$top={top}{filter}&$select={LIST_FIELDS}&$orderby=ReceivedDateTime%20desc",
+            encode(id)
         );
-        Ok(
-            serde_json::from_value::<Page<Mail>>(self.request("GET", &url, json!({}), None)?)?
-                .value,
-        )
+        self.mails(folder_id, &url)
     }
 
     /// Which of these messages are still unread. One gone from the mailbox counts as read; any
@@ -728,7 +852,8 @@ impl Outlook {
     pub fn unread_among(&mut self, ids: &[String]) -> Vec<String> {
         ids.iter()
             .filter(|id| {
-                let url = format!("{API}/messages/{}?$select=IsRead", encode(id));
+                let (api, id) = route(id);
+                let url = format!("{api}/messages/{}?$select=IsRead", encode(id));
                 match self.request("GET", &url, json!({}), None) {
                     Ok(answer) => answer["IsRead"].as_bool() == Some(false),
                     Err(error) => !error.to_string().starts_with("HTTP 404"),
@@ -752,9 +877,11 @@ impl Outlook {
 
     /// The message body as Outlook stores it: HTML or plain text.
     pub fn body(&mut self, id: &str) -> Result<MailBody> {
+        // `id` keeps its mailbox for the attachment calls below.
+        let (api, raw) = route(id);
         let url = format!(
-            "{API}/messages/{}?$select=Body,ToRecipients,HasAttachments",
-            encode(id)
+            "{api}/messages/{}?$select=Body,ToRecipients,HasAttachments",
+            encode(raw)
         );
         let message = self.request("GET", &url, json!({}), None)?;
         let body = &message["Body"];
@@ -768,45 +895,69 @@ impl Outlook {
             })
             .map(str::to_owned)
             .collect();
-        let attachments = if message["HasAttachments"].as_bool() == Some(true) {
+        let html = body["ContentType"]
+            .as_str()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("html"));
+        let mut content = body["Content"].as_str().unwrap_or_default().to_owned();
+        // Outlook says HasAttachments false for a mail with only inline images.
+        let mut attachments = if message["HasAttachments"].as_bool() == Some(true)
+            || (html && content.contains("cid:"))
+        {
             self.attachments(id)?
         } else {
             Vec::new()
         };
+        for inline in attachments.iter().filter(|attachment| attachment.is_inline) {
+            // A missing inline image leaves its reference; the rest of the mail still shows.
+            let Ok(file) = self.attachment(id, &inline.id) else {
+                continue;
+            };
+            let (Some(cid), Some(data)) =
+                (file["ContentId"].as_str(), file["ContentBytes"].as_str())
+            else {
+                continue;
+            };
+            let kind = inline.content_type.as_deref().unwrap_or("image/png");
+            let reference = format!("cid:{}", cid.trim_matches(['<', '>']));
+            content = content.replace(&reference, &format!("data:{kind};base64,{data}"));
+        }
+        attachments.retain(|attachment| !attachment.is_inline);
         Ok(MailBody {
             attachments,
             to,
-            html: body["ContentType"]
-                .as_str()
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("html")),
-            content: body["Content"].as_str().unwrap_or_default().to_owned(),
+            html,
+            content,
         })
     }
 
     fn attachments(&mut self, id: &str) -> Result<Vec<Attachment>> {
+        let (api, id) = route(id);
         let url = format!(
-            "{API}/messages/{}/attachments?$select=Name,Size,IsInline",
+            "{api}/messages/{}/attachments?$select=Name,Size,IsInline,ContentType",
             encode(id)
         );
-        let mut attachments = serde_json::from_value::<Page<Attachment>>(self.request(
+        Ok(serde_json::from_value::<Page<Attachment>>(self.request(
             "GET",
             &url,
             json!({}),
             None,
         )?)?
-        .value;
-        attachments.retain(|attachment| !attachment.is_inline);
-        Ok(attachments)
+        .value)
+    }
+
+    fn attachment(&mut self, mail: &str, attachment: &str) -> Result<serde_json::Value> {
+        let (api, mail) = route(mail);
+        let url = format!(
+            "{api}/messages/{}/attachments/{}",
+            encode(mail),
+            encode(attachment)
+        );
+        self.request("GET", &url, json!({}), None)
     }
 
     /// The file's bytes; an attached mail or a link to OneDrive has none.
     pub fn attachment_bytes(&mut self, mail: &str, attachment: &str) -> Result<Vec<u8>> {
-        let url = format!(
-            "{API}/messages/{}/attachments/{}",
-            encode(mail),
-            encode(attachment)
-        );
-        let answer = self.request("GET", &url, json!({}), None)?;
+        let answer = self.attachment(mail, attachment)?;
         let content = answer["ContentBytes"]
             .as_str()
             .ok_or(t!("attachment.unsupported"))?;
@@ -836,8 +987,9 @@ impl Outlook {
 
     /// Replies to the sender, or with `all` to everyone; Outlook adds the quoted original and keeps the thread.
     pub fn reply(&mut self, id: &str, text: &str, all: bool) -> Result<()> {
+        let (api, id) = route(id);
         let action = if all { "replyall" } else { "reply" };
-        let url = format!("{API}/messages/{}/{action}", encode(id));
+        let url = format!("{api}/messages/{}/{action}", encode(id));
         let body = json!({"Comment": text_to_html(text)});
         self.request("POST", &url, json!({}), Some(body))?;
         Ok(())
@@ -845,7 +997,8 @@ impl Outlook {
 
     /// Forwards a message with its attachments; `text` goes above the original.
     pub fn forward(&mut self, id: &str, to: &[String], text: &str) -> Result<()> {
-        let url = format!("{API}/messages/{}/forward", encode(id));
+        let (api, id) = route(id);
+        let url = format!("{api}/messages/{}/forward", encode(id));
         let body = json!({"Comment": text_to_html(text), "ToRecipients": recipients(to)});
         self.request("POST", &url, json!({}), Some(body))?;
         Ok(())
@@ -853,14 +1006,16 @@ impl Outlook {
 
     /// Moves a message to another folder: an id, or a well-known name like `archive` or `deleteditems`.
     pub fn move_to(&mut self, id: &str, destination: &str) -> Result<()> {
-        let url = format!("{API}/messages/{}/move", encode(id));
+        let (api, id) = route(id);
+        let url = format!("{api}/messages/{}/move", encode(id));
         let body = json!({"DestinationId": destination});
         self.request("POST", &url, json!({}), Some(body))?;
         Ok(())
     }
 
     pub fn set_flag(&mut self, id: &str, flagged: bool) -> Result<()> {
-        let url = format!("{API}/messages/{}", encode(id));
+        let (api, id) = route(id);
+        let url = format!("{api}/messages/{}", encode(id));
         let status = if flagged { "Flagged" } else { "NotFlagged" };
         let body = json!({"Flag": {"FlagStatus": status}});
         self.request("PATCH", &url, json!({}), Some(body))?;
@@ -1010,10 +1165,30 @@ impl Outlook {
     }
 
     pub fn mark_read(&mut self, id: &str) -> Result<()> {
-        let url = format!("{API}/messages/{}", encode(id));
+        let (api, id) = route(id);
+        let url = format!("{api}/messages/{}", encode(id));
         self.request("PATCH", &url, json!({}), Some(json!({"IsRead": true})))?;
         Ok(())
     }
+}
+
+/// The addresses of the delegate mailboxes in an Autodiscover answer, lowercased.
+fn alternative_mailboxes(xml: &str) -> Vec<String> {
+    let document = scraper::Html::parse_fragment(xml);
+    let selector = scraper::Selector::parse("alternativemailbox").expect("a valid selector");
+    let field = |mailbox: &scraper::ElementRef, name: &str| {
+        let selector = scraper::Selector::parse(name).expect("a valid selector");
+        mailbox
+            .select(&selector)
+            .next()
+            .map(|found| found.text().collect::<String>().trim().to_lowercase())
+    };
+    document
+        .select(&selector)
+        .filter(|mailbox| field(mailbox, "type").as_deref() == Some("delegate"))
+        .filter_map(|mailbox| field(&mailbox, "smtpaddress"))
+        .filter(|address| address.contains('@') && !address.contains(SHARED))
+        .collect()
 }
 
 fn host_and_path(url: &str) -> Option<(&str, &str)> {
@@ -1170,6 +1345,28 @@ mod tests {
         let script = acquirer_script();
         assert!(script.ends_with("return acquire;})"));
         assert!(!script.contains("__UNSEAL__") && !script.contains("__ASKS_FOR_SIGN_IN__"));
+    }
+
+    #[test]
+    fn finds_automapped_mailboxes() {
+        let xml = "<?xml version=\"1.0\"?><Autodiscover><Response><Account>\
+            <AlternativeMailbox><Type>Delegate</Type><DisplayName>Support</DisplayName>\
+            <SmtpAddress>Support@Firma.nl</SmtpAddress></AlternativeMailbox>\
+            <AlternativeMailbox><Type>Archive</Type><SmtpAddress>x@firma.nl</SmtpAddress></AlternativeMailbox>\
+            </Account></Response></Autodiscover>";
+        assert_eq!(alternative_mailboxes(xml), ["support@firma.nl"]);
+    }
+
+    #[test]
+    fn shared_ids_route_to_their_mailbox() {
+        let mut id = "AAMk-1_x=".to_owned();
+        assert_eq!(route(&id), (API.to_owned(), "AAMk-1_x="));
+        tag(Some("team@firma.nl"), &mut id);
+        assert_eq!(id, "team@firma.nl|AAMk-1_x=");
+        assert_eq!(
+            route(&id),
+            (format!("{USERS}/team%40firma.nl"), "AAMk-1_x=")
+        );
     }
 
     #[test]

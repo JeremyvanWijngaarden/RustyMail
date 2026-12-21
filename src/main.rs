@@ -8,7 +8,7 @@ mod settings;
 mod style;
 mod update;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use std::borrow::Cow;
@@ -199,6 +199,12 @@ struct App {
     body: Vec<html::Span>,
     /// The original HTML of the open message, for "Openen in browser".
     body_html: Option<String>,
+    /// The loaded images of `body`, by span index.
+    images: HashMap<usize, image::Handle>,
+    /// The user asked to load this mail's external images.
+    show_images: bool,
+    /// The address being typed under the settings' shared mailboxes.
+    shared_typing: String,
     /// The open message's attachments.
     attachments: Vec<outlook::Attachment>,
     /// A PDF attachment shown in place of the message body.
@@ -338,6 +344,12 @@ enum Message {
     /// A further page of a folder, fetched after skipping the given number of messages.
     MoreMails(String, usize, Result<Vec<Mail>, String>),
     Open(String),
+    /// Fetches the open mail's external images.
+    LoadImages,
+    /// The bytes of the open mail's image at a span index.
+    Image(String, usize, Result<Vec<u8>, String>),
+    /// Up or Down: open the mail above (-1) or below (1) the open one.
+    Step(isize),
     Body(String, Result<MailBody, String>),
     OpenLink(String),
     Tick,
@@ -349,6 +361,10 @@ enum Message {
     Notification(notify::Event),
     Focused(bool),
     SetNotifications(bool),
+    SetLoadImages(bool),
+    SharedTyping(String),
+    AddShared,
+    RemoveShared(String),
     OpenInBrowser,
     /// Downloads an attachment of the open message, then opens it or saves it in Downloads.
     Attachment {
@@ -480,9 +496,8 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
     match message {
         Message::Connected(Ok(session)) => {
             app.status = t!("status.loading_folders").into();
-            let folders = session.run(|outlook| outlook.folders());
             app.session = Some(session);
-            Task::perform(folders, Message::Folders)
+            load_folders(app)
         }
         Message::Install => {
             app.offer = Offer::Installing;
@@ -809,6 +824,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 app.folders.first().map(|inbox| inbox.id.clone()),
                 app.seen.clone(),
             );
+            let shared = app.prefs.shared.clone();
             let watched: Vec<String> = app
                 .notified
                 .iter()
@@ -822,7 +838,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                     };
                     let unread = outlook.unread_among(&watched);
                     Ok((
-                        outlook.folders()?,
+                        outlook.folders(&shared)?,
                         outlook.messages(&id, 0, FOLDER_SIZE)?,
                         arrived,
                         unread,
@@ -884,6 +900,8 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             app.open = Some(id.clone());
             app.body = plain_spans(&t!("status.loading"));
             app.body_html = None;
+            app.images.clear();
+            app.show_images = false;
             app.body_to.clear();
             app.attachments.clear();
             app.pdf = None;
@@ -914,6 +932,23 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 },
             );
             Task::batch([body, mark])
+        }
+        Message::Step(by) => {
+            if app.calendar || app.settings || app.mails.is_empty() {
+                return Task::none();
+            }
+            let index = match app
+                .open
+                .as_ref()
+                .and_then(|open| app.mails.iter().position(|mail| &mail.id == open))
+            {
+                Some(i) => i.saturating_add_signed(by).min(app.mails.len() - 1),
+                None => 0,
+            };
+            if app.open.as_ref() == Some(&app.mails[index].id) {
+                return Task::none();
+            }
+            update(app, Message::Open(app.mails[index].id.clone()))
         }
         Message::Body(id, mut body) => {
             let attachments = body
@@ -948,6 +983,26 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 app.body_html = original;
                 app.body_to = to;
                 app.attachments = attachments;
+                for (at, span) in app.body.iter().enumerate() {
+                    if let Some(bytes) = span.image.as_deref().and_then(data_uri) {
+                        app.images.insert(at, image::Handle::from_bytes(bytes));
+                    }
+                }
+                if app.prefs.load_images {
+                    return fetch_images(app);
+                }
+            }
+            Task::none()
+        }
+        Message::LoadImages => {
+            app.show_images = true;
+            fetch_images(app)
+        }
+        Message::Image(mail, at, bytes) => {
+            if app.open.as_ref() == Some(&mail)
+                && let Ok(bytes) = bytes
+            {
+                app.images.insert(at, image::Handle::from_bytes(bytes));
             }
             Task::none()
         }
@@ -1247,6 +1302,42 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::Focused(focused) => {
             app.focused = focused;
             Task::none()
+        }
+        Message::SetLoadImages(on) => {
+            app.prefs.load_images = on;
+            settings::save(&app.prefs);
+            // The notice disappears, so the open mail gets its images now.
+            if on && !app.show_images {
+                return fetch_images(app);
+            }
+            Task::none()
+        }
+        Message::SharedTyping(typed) => {
+            app.shared_typing = typed;
+            Task::none()
+        }
+        Message::AddShared => {
+            let address = app.shared_typing.trim().to_lowercase();
+            // The separator of shared ids (see outlook::SHARED) can never be part of an address.
+            if !address.contains('@')
+                || address.contains('|')
+                || address.contains(char::is_whitespace)
+            {
+                app.status = t!("settings.shared_invalid").into();
+                return Task::none();
+            }
+            app.shared_typing.clear();
+            if app.prefs.shared.contains(&address) {
+                return Task::none();
+            }
+            app.prefs.shared.push(address);
+            settings::save(&app.prefs);
+            load_folders(app)
+        }
+        Message::RemoveShared(address) => {
+            app.prefs.shared.retain(|known| *known != address);
+            settings::save(&app.prefs);
+            load_folders(app)
         }
         Message::SetNotifications(on) => {
             app.prefs.notifications = on;
@@ -1999,7 +2090,14 @@ fn sidebar_view(app: &App, c: Colors) -> Element<'_, Message> {
                 space::horizontal().width(16).into()
             };
             let selected = app.folder.as_ref() == Some(&folder.id);
-            let unread = folder.unread_item_count;
+            // A folded shared mailbox shows its inbox's count, which comes right after it.
+            let unread = match folder.is_shared_root() && !app.expanded.contains(&folder.id) {
+                true => app
+                    .folders
+                    .get(index + 1)
+                    .map_or(0, |inbox| inbox.unread_item_count),
+                false => folder.unread_item_count,
+            };
             let name_font = if selected || unread > 0 {
                 weight(SANS, font::Weight::Semibold)
             } else {
@@ -2034,7 +2132,12 @@ fn sidebar_view(app: &App, c: Colors) -> Element<'_, Message> {
             .width(Length::Fill)
             .padding([0, 10])
             .style(style::row_button(c, selected, 7.0))
-            .on_press(Message::SelectFolder(folder.id.clone()));
+            // A shared mailbox's heading holds no mail: it folds open like Outlook's.
+            .on_press(if folder.is_shared_root() {
+                Message::ToggleFolder(folder.id.clone())
+            } else {
+                Message::SelectFolder(folder.id.clone())
+            });
             row![chevron, folder_button]
                 .align_y(Alignment::Center)
                 .padding(Padding::ZERO.left(14.0 * folder.depth as f32))
@@ -2098,8 +2201,12 @@ fn folder_icon(index: usize, folder: &Folder) -> &'static str {
     let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
     if index == 0 {
         icons::INBOX
-    } else if folder.depth > 0 {
+    } else if folder.is_shared_root() {
+        icons::MAIL
+    } else if folder.depth > folder.top_depth() {
         icons::FOLDER
+    } else if has(&["postvak in", "inbox"]) {
+        icons::INBOX
     } else if has(&["verzonden", "sent"]) {
         icons::SENT
     } else if has(&["concept", "draft"]) {
@@ -2474,7 +2581,8 @@ fn reading_view<'a>(app: &'a App, mail: &'a Mail, c: Colors) -> Element<'a, Mess
                     .font(weight(SANS, font::Weight::Bold)),
                 sender,
                 attachments,
-                body_view(&app.body),
+                images_notice(app, c),
+                body_view(&app.body, Some(&app.images), app.dark),
             ]
             .spacing(18)
             .padding([26, 32])
@@ -2589,10 +2697,206 @@ fn plain_spans(text: &str) -> Vec<html::Span> {
     }]
 }
 
-fn body_view(spans: &[html::Span]) -> Element<'_, Message> {
+/// Fetches the folder list, shared mailboxes included; `Folders` shows it.
+fn load_folders(app: &mut App) -> Task<Message> {
+    let Some(session) = &app.session else {
+        return Task::none();
+    };
+    app.status = t!("status.loading_folders").into();
+    let shared = app.prefs.shared.clone();
+    Task::perform(
+        session.run(move |outlook| outlook.folders(&shared)),
+        Message::Folders,
+    )
+}
+
+/// "Afbeeldingen laden" above a mail whose external images were held back.
+fn images_notice(app: &App, c: Colors) -> Element<'_, Message> {
+    if app.prefs.load_images
+        || app.show_images
+        || !app.body.iter().any(|span| span.remote_image().is_some())
+    {
+        return space().into();
+    }
+    container(
+        row![
+            icon(icons::IMAGE, 14.0, c.muted),
+            text(t!("reading.images_blocked"))
+                .size(12.5)
+                .color(c.muted)
+                .width(Length::Fill),
+            outline_button(
+                icons::DOWNLOAD,
+                t!("reading.load_images"),
+                Some(Message::LoadImages),
+                c
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .padding([8, 12])
+    .style(style::boxed(c.panel2, c, 8.0))
+    .into()
+}
+
+/// Fetches the open mail's external images, each in its own worker.
+fn fetch_images(app: &App) -> Task<Message> {
+    let Some(mail) = &app.open else {
+        return Task::none();
+    };
+    Task::batch(app.body.iter().enumerate().filter_map(|(at, span)| {
+        let (url, mail) = (span.remote_image()?.to_owned(), mail.clone());
+        Some(Task::perform(
+            background(move || {
+                ureq::get(&url)
+                    .call()
+                    .and_then(|mut answer| {
+                        answer
+                            .body_mut()
+                            .with_config()
+                            .limit(20 << 20)
+                            .read_to_vec()
+                    })
+                    .map_err(|error| error.to_string())
+            }),
+            move |bytes| Message::Image(mail.clone(), at, bytes),
+        ))
+    }))
+}
+
+/// The bytes of a base64 `data:` URI.
+fn data_uri(src: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let (head, data) = src.split_once(',')?;
+    head.ends_with(";base64").then(|| {
+        base64::engine::general_purpose::STANDARD
+            .decode(data.trim())
+            .ok()
+    })?
+}
+
+fn luminance([r, g, b]: [u8; 3]) -> f32 {
+    (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0
+}
+
+/// A block's background; in dark mode, like Outlook, a light one turns dark in the same hue,
+/// and a light gray or white one goes, leaving the pane's own background.
+fn shown_background(frame: &html::Frame, dark: bool) -> Option<[u8; 3]> {
+    let back = frame.background?;
+    let (high, low) = (*back.iter().max()?, *back.iter().min()?);
+    if !dark || u16::from(high) + u16::from(low) <= 255 {
+        return Some(back);
+    }
+    if high - low < 24 {
+        return None;
+    }
+    // Inverting flips the lightness and the hue; (max + min) - c turns the hue back.
+    let inverted = back.map(|c| 255 - c);
+    Some(inverted.map(|c| (255 - low) + (255 - high) - c))
+}
+
+/// A mail's text color, unless it would vanish against what is behind it (`back`, or the theme).
+/// On a colored block an unreadable color turns white or black, whichever stands out.
+fn readable(color: Option<[u8; 3]>, back: Option<[u8; 3]>, dark: bool) -> Option<iced::Color> {
+    let behind = back.map_or(if dark { 0.1 } else { 1.0 }, luminance);
+    if let Some(color) = color.filter(|&color| (luminance(color) - behind).abs() >= 0.4) {
+        return Some(iced::Color::from_rgb8(color[0], color[1], color[2]));
+    }
+    back.map(|_| {
+        if behind < 0.5 {
+            iced::Color::WHITE
+        } else {
+            iced::Color::BLACK
+        }
+    })
+}
+
+/// The body's text runs, broken by the images among them and boxed in their colored blocks.
+fn body_view<'a>(
+    spans: &'a [html::Span],
+    images: Option<&'a HashMap<usize, image::Handle>>,
+    dark: bool,
+) -> Element<'a, Message> {
+    blocks(spans, 0..spans.len(), 0, None, images, dark)
+}
+
+/// The spans in `range`, which all sit in the same `depth` frames, on the background `back`.
+fn blocks<'a>(
+    spans: &'a [html::Span],
+    range: std::ops::Range<usize>,
+    depth: usize,
+    back: Option<[u8; 3]>,
+    images: Option<&'a HashMap<usize, image::Handle>>,
+    dark: bool,
+) -> Element<'a, Message> {
+    let mut out = column![].spacing(10);
+    let mut at = range.start;
+    while at < range.end {
+        let part = &spans[at];
+        if let Some(frame) = part.frames.get(depth) {
+            let stop = (at..range.end)
+                .find(|&i| spans[i].frames.get(depth).map(|f| f.id) != Some(frame.id))
+                .unwrap_or(range.end);
+            let background = shown_background(frame, dark);
+            let inner = blocks(
+                spans,
+                at..stop,
+                depth + 1,
+                background.or(back),
+                images,
+                dark,
+            );
+            let rgb = |[r, g, b]: [u8; 3]| iced::Color::from_rgb8(r, g, b);
+            let border = iced::Border {
+                color: frame.border.map(rgb).unwrap_or_default(),
+                width: if frame.border.is_some() { 1.0 } else { 0.0 },
+                radius: 4.0.into(),
+            };
+            let boxed = background.is_some() || frame.border.is_some();
+            out = out.push(
+                container(inner)
+                    .width(Length::Fill)
+                    .padding(if boxed { 14 } else { 0 })
+                    .style(move |_| container::Style {
+                        background: background.map(|back| rgb(back).into()),
+                        border,
+                        ..container::Style::default()
+                    }),
+            );
+            at = stop;
+        } else if part.image.is_some() {
+            match images.and_then(|images| images.get(&at)) {
+                Some(handle) => out = out.push(image(handle.clone())),
+                // Not loaded (yet): the alt text stands in.
+                None => out = out.push(text_view(&spans[at..=at], back, dark)),
+            }
+            at += 1;
+        } else {
+            let stop = (at..range.end)
+                .find(|&i| spans[i].frames.len() > depth || spans[i].image.is_some())
+                .unwrap_or(range.end);
+            out = out.push(text_view(&spans[at..stop], back, dark));
+            at = stop;
+        }
+    }
+    out.into()
+}
+
+/// A run of text; `None` when it holds nothing but white space, such as the gap between blocks.
+fn text_view(
+    spans: &[html::Span],
+    back: Option<[u8; 3]>,
+    dark: bool,
+) -> Option<Element<'_, Message>> {
+    if spans.iter().all(|part| part.text.trim().is_empty()) {
+        return None;
+    }
+    let last = spans.len() - 1;
     let spans: Vec<_> = spans
         .iter()
-        .map(|part| {
+        .enumerate()
+        .map(|(at, part)| {
             let font = Font {
                 weight: if part.bold {
                     font::Weight::Bold
@@ -2606,17 +2910,29 @@ fn body_view(spans: &[html::Span]) -> Element<'_, Message> {
                 },
                 ..SANS
             };
-            span(part.text.as_str())
+            // The line breaks around a block are its frame's padding now.
+            let mut words = part.text.as_str();
+            if at == 0 {
+                words = words.trim_start_matches('\n');
+            }
+            if at == last {
+                words = words.trim_end_matches('\n');
+            }
+            span(words)
                 .font(font)
-                .size(if part.heading { 20 } else { 14 })
-                .underline(part.link.is_some())
+                .size(part.size.unwrap_or(if part.heading { 20.0 } else { 14.0 }))
+                .underline(part.link.is_some() || part.underline)
+                .strikethrough(part.strike)
+                .color_maybe(readable(part.color, back, dark))
                 .link_maybe(part.link.clone())
         })
         .collect();
-    rich_text(spans)
-        .line_height(1.6)
-        .on_link_click(Message::OpenLink)
-        .into()
+    Some(
+        rich_text(spans)
+            .line_height(1.6)
+            .on_link_click(Message::OpenLink)
+            .into(),
+    )
 }
 
 /// Opens an http(s) or mailto link in the user's own browser or mail handler.
@@ -3112,7 +3428,7 @@ fn subscription(app: &App) -> Subscription<Message> {
     Subscription::batch([theme, keys, updates, refresh, focus, notifications])
 }
 
-/// Ctrl+K jumps to search; Esc leaves the search results; Delete trashes the open mail.
+/// Ctrl+K jumps to search; Esc leaves the search results; Delete trashes the open mail; Up/Down walk the list.
 fn shortcut(event: iced::keyboard::Event) -> Option<Message> {
     use iced::keyboard::{Event, Key, key::Named};
     if let Event::ModifiersChanged(modifiers) = event {
@@ -3127,6 +3443,8 @@ fn shortcut(event: iced::keyboard::Event) -> Option<Message> {
         Key::Named(Named::Enter) if modifiers.command() => Some(Message::SaveDraft),
         Key::Named(Named::Escape) => Some(Message::ClearSearch),
         Key::Named(Named::Delete) => Some(Message::Delete),
+        Key::Named(Named::ArrowUp) => Some(Message::Step(-1)),
+        Key::Named(Named::ArrowDown) => Some(Message::Step(1)),
         _ => None,
     }
 }
@@ -3333,6 +3651,33 @@ mod paging_tests {
         assert_eq!(
             ids(&keep_older_pages(fresh, &mails(0..120))),
             ids(&mails(500..500 + FOLDER_SIZE))
+        );
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::{html, shown_background};
+
+    #[test]
+    fn dark_mode_darkens_light_backgrounds_in_their_hue() {
+        let frame = |rgb| html::Frame {
+            id: 1,
+            background: Some(rgb),
+            border: None,
+        };
+        assert_eq!(
+            shown_background(&frame([0x8a, 0xbf, 0xc7]), true),
+            Some([0x38, 0x6d, 0x75])
+        );
+        assert_eq!(
+            shown_background(&frame([0xff, 0xeb, 0xb3]), true),
+            Some([0x4c, 0x38, 0x00])
+        );
+        assert_eq!(shown_background(&frame([0xf7, 0xf7, 0xf7]), true), None);
+        assert_eq!(
+            shown_background(&frame([0x8a, 0xbf, 0xc7]), false),
+            Some([0x8a, 0xbf, 0xc7])
         );
     }
 }
