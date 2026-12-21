@@ -1983,7 +1983,7 @@ pub fn details<'a>(app: &'a App, c: Colors) -> Element<'a, Message> {
 
     if let Some(detail) = detail.filter(|detail| !detail.note.is_empty()) {
         parts.push(
-            container(body_view(&detail.note))
+            container(body_view(&detail.note, None, app.dark))
                 .width(Length::Fill)
                 .padding(12)
                 .style(style::rounded(c.panel2, 8.0))
