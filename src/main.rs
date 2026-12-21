@@ -617,6 +617,10 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::FocusSearch => iced::widget::operation::focus(SEARCH_FIELD),
         Message::Archive | Message::Delete => {
+            // The Delete key also arrives here, so ignore it while the mail view is hidden.
+            if app.calendar || app.settings {
+                return Task::none();
+            }
             let (Some(session), Some(mail)) = (&app.session, app.open_mail()) else {
                 return Task::none();
             };
@@ -648,9 +652,18 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         } => {
             match done {
                 Ok(done) => {
+                    let index = app.mails.iter().position(|known| known.id == mail);
                     app.mails.retain(|known| known.id != mail);
+                    let mut next = Task::none();
                     if app.open.as_ref() == Some(&mail) {
                         app.open = None;
+                        // Open the mail that slid into its place, or the new last one.
+                        if let Some(below) = index
+                            .and_then(|i| app.mails.get(i).or(app.mails.last()))
+                            .map(|below| below.id.clone())
+                        {
+                            next = update(app, Message::Open(below));
+                        }
                     }
                     if was_unread
                         && let Some(folder) = app
@@ -661,6 +674,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                         folder.unread_item_count = folder.unread_item_count.saturating_sub(1);
                     }
                     app.status = done;
+                    return next;
                 }
                 Err(error) => app.status = t!("status.failed", error = error).into(),
             }
@@ -3098,7 +3112,7 @@ fn subscription(app: &App) -> Subscription<Message> {
     Subscription::batch([theme, keys, updates, refresh, focus, notifications])
 }
 
-/// Ctrl+K jumps to search; Esc leaves the search results.
+/// Ctrl+K jumps to search; Esc leaves the search results; Delete trashes the open mail.
 fn shortcut(event: iced::keyboard::Event) -> Option<Message> {
     use iced::keyboard::{Event, Key, key::Named};
     if let Event::ModifiersChanged(modifiers) = event {
@@ -3112,6 +3126,7 @@ fn shortcut(event: iced::keyboard::Event) -> Option<Message> {
         Key::Character(",") if modifiers.command() => Some(Message::ToggleSettings),
         Key::Named(Named::Enter) if modifiers.command() => Some(Message::SaveDraft),
         Key::Named(Named::Escape) => Some(Message::ClearSearch),
+        Key::Named(Named::Delete) => Some(Message::Delete),
         _ => None,
     }
 }
