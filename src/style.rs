@@ -5,6 +5,8 @@ use iced::{Background, Border, Color, Element, Font, Length, Theme, font, theme:
 
 #[derive(Debug, Clone, Copy)]
 pub struct Colors {
+    /// Behind panels, such as the settings page's content.
+    pub bg: Color,
     pub panel: Color,
     pub panel2: Color,
     pub line: Color,
@@ -21,11 +23,12 @@ pub struct Colors {
 /// The calendar checkboxes in the sidebar, in the same order as `Colors::events`.
 pub const SWATCHES: [Color; 4] = [hex(0xC2541F), hex(0x2F6BC4), hex(0x2E8B57), hex(0x7A4FC9)];
 
-const fn hex(rgb: u32) -> Color {
+pub const fn hex(rgb: u32) -> Color {
     Color::from_rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
 pub const LIGHT: Colors = Colors {
+    bg: hex(0xF4F4F2),
     panel: hex(0xFFFFFF),
     panel2: hex(0xF0F0EE),
     line: hex(0xE2E2DF),
@@ -44,6 +47,7 @@ pub const LIGHT: Colors = Colors {
 };
 
 pub const DARK: Colors = Colors {
+    bg: hex(0x0E0F11),
     panel: hex(0x121316),
     panel2: hex(0x18191D),
     line: hex(0x26282E),
@@ -225,6 +229,48 @@ pub fn backdrop(_: &Theme) -> container::Style {
 }
 
 /// In person or Teams: the chosen card is outlined in the accent.
+/// A settings section in the settings dialog's side list.
+pub fn nav_button(c: Colors, chosen: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: (chosen || hovered).then_some(Background::Color(c.sel)),
+            text_color: if chosen { c.text } else { c.muted },
+            border: Border::default().rounded(7),
+            ..button::Style::default()
+        }
+    }
+}
+
+/// A theme choice with its small preview; the chosen one is ringed in the accent.
+pub fn theme_card(c: Colors, chosen: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, _| button::Style {
+        background: Some(Background::Color(c.panel2)),
+        text_color: c.text,
+        border: Border {
+            color: if chosen { c.accent } else { c.line },
+            width: if chosen { 2.0 } else { 1.0 },
+            radius: 10.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+/// For an action that removes something, such as clearing the cache.
+pub fn danger_button(_: Colors) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| button::Style {
+        background: matches!(status, button::Status::Hovered | button::Status::Pressed)
+            .then_some(Background::Color(Color::from_rgba8(0xC2, 0x41, 0x3A, 0.12))),
+        text_color: hex(0xE0605A),
+        border: Border {
+            color: hex(0xC2413A),
+            width: 1.0,
+            radius: 7.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
 pub fn choice_card(c: Colors, chosen: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, _| button::Style {
         background: Some(Background::Color(if chosen {

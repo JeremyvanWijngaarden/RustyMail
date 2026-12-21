@@ -76,6 +76,17 @@ pub fn save_seen(received: &str) {
     save(dir().map(|dir| dir.join("seen.json")), received);
 }
 
+/// How many bytes the cache takes on disk.
+pub fn size() -> u64 {
+    dir()
+        .and_then(|dir| fs::read_dir(dir).ok())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.metadata().ok())
+        .map(|meta| meta.len())
+        .sum()
+}
+
 pub fn folders() -> Vec<Folder> {
     load(dir().map(|dir| dir.join("folders.json"))).unwrap_or_default()
 }
