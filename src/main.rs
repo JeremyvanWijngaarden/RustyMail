@@ -210,8 +210,8 @@ struct App {
     prefs: settings::Settings,
     /// Arrival time of the newest inbox message already notified about; None until counted.
     seen: Option<String>,
-    /// Notifications on the desktop: the mails each is about, and its id there.
-    notified: Vec<(Vec<String>, u32)>,
+    /// Notifications on the desktop: the mails each is about, its id there, what a click opens.
+    notified: Vec<(Vec<String>, u32, notify::Clicked)>,
     /// The window has the keyboard focus: new mail in the inbox on screen needs no notification.
     focused: bool,
     /// The day the calendar is on; the grid shows it or its week.
@@ -335,6 +335,8 @@ enum Message {
     /// Folders, the open folder's first page, the inbox mail received since `seen`, and which
     /// mails of the notifications on screen are still unread.
     Refreshed(String, Result<Refresh, String>),
+    /// A notification is up, with this id when the desktop took it.
+    Notified(Vec<String>, notify::Clicked, Option<u32>),
     Notification(notify::Event),
     Focused(bool),
     SetNotifications(bool),
@@ -778,7 +780,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             let watched: Vec<String> = app
                 .notified
                 .iter()
-                .flat_map(|(mails, _)| mails.clone())
+                .flat_map(|(mails, ..)| mails.clone())
                 .collect();
             Task::perform(
                 session.run(move |outlook| {
@@ -1175,18 +1177,27 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             app.status = t!("status.mark_read_failed", error = error).into();
             Task::none()
         }
-        Message::Notification(notify::Event::Shown(mails, id)) => {
-            app.notified.push((mails, id));
+        Message::Notified(_, _, None) => Task::none(),
+        Message::Notified(mails, clicked, Some(id)) => {
+            app.notified.push((mails, id, clicked));
             // As Rusty Teams: at most this many remembered; older ones stay in the history.
             if app.notified.len() > 200 {
                 app.notified.remove(0);
             }
             Task::none()
         }
-        Message::Notification(notify::Event::Ended(id, clicked)) => {
-            app.notified.retain(|(_, known)| *known != id);
-            let Some(clicked) = clicked else {
-                return Task::none();
+        Message::Notification(notify::Event::Closed(id)) => {
+            app.notified.retain(|(_, known, _)| *known != id);
+            Task::none()
+        }
+        Message::Notification(notify::Event::Clicked(id)) => {
+            let Some(clicked) = app
+                .notified
+                .iter()
+                .find(|(_, known, _)| *known == id)
+                .map(|(.., clicked)| clicked.clone())
+            else {
+                return Task::none(); // another app's notification
             };
             let mut tasks = vec![window::latest().and_then(window::gain_focus)];
             app.calendar = false;
@@ -2215,11 +2226,10 @@ fn notify_new_mail(app: &mut App, arrived: Vec<Mail>) -> Task<Message> {
     Task::batch(
         notify::for_new_mail(&unread)
             .into_iter()
-            .map(|(notification, mails, clicked)| {
-                Task::run(
-                    notify::run(notification, mails, clicked),
-                    Message::Notification,
-                )
+            .map(|(note, mails, clicked)| {
+                Task::perform(background(move || notify::show(&note)), move |id| {
+                    Message::Notified(mails.clone(), clicked.clone(), id)
+                })
             }),
     )
 }
@@ -2228,11 +2238,11 @@ fn notify_new_mail(app: &mut App, arrived: Vec<Mail>) -> Task<Message> {
 fn withdraw_read(app: &mut App, read: impl Fn(&str) -> bool) -> Task<Message> {
     let (done, kept) = std::mem::take(&mut app.notified)
         .into_iter()
-        .partition::<Vec<_>, _>(|(mails, _)| mails.iter().all(|mail| read(mail)));
+        .partition::<Vec<_>, _>(|(mails, ..)| mails.iter().all(|mail| read(mail)));
     app.notified = kept;
     Task::batch(
         done.into_iter()
-            .map(|(_, id)| Task::future(background(move || notify::withdraw(id))).discard()),
+            .map(|(_, id, _)| Task::future(background(move || notify::withdraw(id))).discard()),
     )
 }
 
@@ -3094,7 +3104,8 @@ fn subscription(app: &App) -> Subscription<Message> {
         window::Event::Unfocused => Some(Message::Focused(false)),
         _ => None,
     });
-    Subscription::batch([theme, keys, updates, refresh, focus])
+    let notifications = Subscription::run(notify::events).map(Message::Notification);
+    Subscription::batch([theme, keys, updates, refresh, focus, notifications])
 }
 
 /// Ctrl+K jumps to search; Esc leaves the search results.
