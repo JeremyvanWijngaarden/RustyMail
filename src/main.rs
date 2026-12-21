@@ -110,6 +110,8 @@ struct Recipients {
     typing: String,
     /// People matching `typing`, from the directory and the user's contacts.
     suggestions: Vec<outlook::Contact>,
+    /// The suggested address that Up and Down point at and Enter picks.
+    highlight: usize,
 }
 
 impl Recipients {
@@ -121,6 +123,13 @@ impl Recipients {
         }
         self.suggestions.clear();
         Ok(())
+    }
+
+    /// The suggested addresses in menu order: per person each of their addresses.
+    fn options(&self) -> impl Iterator<Item = (&outlook::Contact, &String)> {
+        self.suggestions
+            .iter()
+            .flat_map(|person| person.emails.iter().map(move |address| (person, address)))
     }
 
     /// Every address, the typed one too, so nobody has to press Enter before sending.
@@ -649,13 +658,8 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 return Task::none();
             }
             // Esc closes open address suggestions first.
-            let fields = [Field::To, Field::Cc, Field::Bcc, Field::Attendees];
-            if let Some(recipients) = fields.into_iter().find_map(|field| {
-                app.recipients(field)
-                    .filter(|recipients| !recipients.suggestions.is_empty())
-                    .map(|_| field)
-            }) {
-                return update(app, Message::DismissSuggestions(recipients));
+            if let Some(field) = suggesting(app) {
+                return update(app, Message::DismissSuggestions(field));
             }
             // Esc closes a new event or a drag before it touches the search.
             if app.draft.take().is_some()
@@ -974,6 +978,14 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::batch([body, mark])
         }
         Message::Step(by) => {
+            // With suggestions open, Up and Down walk those instead of the mail list.
+            if let Some(field) = suggesting(app)
+                && let Some(recipients) = app.recipients(field)
+            {
+                let last = recipients.options().count().saturating_sub(1);
+                recipients.highlight = recipients.highlight.saturating_add_signed(by).min(last);
+                return Task::none();
+            }
             if app.view != View::Mail || app.settings || app.mails.is_empty() {
                 return Task::none();
             }
@@ -1200,9 +1212,13 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             };
             // A comma or semicolon finishes an address, as Enter does.
             match typed.strip_suffix([',', ';']) {
+                // Taken as typed: unlike Enter, it never picks a suggestion.
                 Some(done) => {
                     recipients.typing = done.to_owned();
-                    update(app, Message::CommitRecipient(field))
+                    if let Err(error) = recipients.commit() {
+                        app.status = error;
+                    }
+                    Task::none()
                 }
                 None => {
                     recipients.typing = typed.clone();
@@ -1215,6 +1231,17 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::CommitRecipient(field) => {
+            let picked = app.recipients(field).and_then(|recipients| {
+                let highlight = recipients.highlight;
+                recipients
+                    .options()
+                    .nth(highlight)
+                    .filter(|_| !recipients.typing.trim().is_empty())
+                    .map(|(_, address)| address.clone())
+            });
+            if let Some(address) = picked {
+                return update(app, Message::PickSuggestion(field, address));
+            }
             if let Some(recipients) = app.recipients(field)
                 && let Err(error) = recipients.commit()
             {
@@ -1492,6 +1519,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             {
                 // A failed search just shows nothing: typing the address still works.
                 recipients.suggestions = found.unwrap_or_default();
+                recipients.highlight = 0;
             }
             Task::none()
         }
@@ -2813,6 +2841,16 @@ fn plain_spans(text: &str) -> Vec<html::Span> {
     }]
 }
 
+/// The address line whose suggestions are open, if any.
+fn suggesting(app: &mut App) -> Option<Field> {
+    [Field::To, Field::Cc, Field::Bcc, Field::Attendees]
+        .into_iter()
+        .find(|&field| {
+            app.recipients(field)
+                .is_some_and(|recipients| !recipients.suggestions.is_empty())
+        })
+}
+
 /// Asks the directory for people matching `query`, from two letters on.
 /// shortcut: one request per keystroke, stale answers dropped by the receiver; debounce if it lags.
 fn people_search(
@@ -3309,8 +3347,10 @@ fn recipients_view(
     if recipients.suggestions.is_empty() || recipients.typing.trim().is_empty() || !editable {
         return dropdown::dropdown(line, None).into();
     }
-    let suggestions = recipients.suggestions.iter().flat_map(|person| {
-        person.emails.iter().map(move |address| {
+    let suggestions = recipients
+        .options()
+        .enumerate()
+        .map(|(index, (person, address))| {
             button(
                 row![
                     style::avatar(&person.name, 24.0),
@@ -3324,11 +3364,10 @@ fn recipients_view(
             )
             .width(Length::Fill)
             .padding([4, 8])
-            .style(style::row_button(c, false, 6.0))
+            .style(style::row_button(c, index == recipients.highlight, 6.0))
             .on_press(Message::PickSuggestion(field, address.clone()))
             .into()
-        })
-    });
+        });
     // Floats over the fields below, as Outlook's suggestions do.
     let menu = container(scrollable(column(suggestions).spacing(1)))
         .max_width(420)
@@ -3846,5 +3885,54 @@ mod background_tests {
             shown_background(&frame([0x8a, 0xbf, 0xc7]), false),
             Some([0x8a, 0xbf, 0xc7])
         );
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn person(name: &str, emails: &[&str]) -> outlook::Contact {
+        outlook::Contact {
+            name: name.into(),
+            emails: emails.iter().map(|email| email.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn arrows_walk_the_suggestions_and_enter_picks_one() {
+        let mut app = App {
+            compose: Some(Compose::new(None, String::new(), String::new())),
+            ..App::default()
+        };
+        let to = &mut app.compose.as_mut().unwrap().to;
+        to.typing = "sa".into();
+        to.suggestions = vec![
+            person("Sam", &["sam@a.nl", "sam@b.nl"]),
+            person("Sanne", &["sanne@a.nl"]),
+        ];
+        for by in [1, 1, 1, -1] {
+            let _ = update(&mut app, Message::Step(by));
+        }
+        assert_eq!(app.compose.as_ref().unwrap().to.highlight, 1);
+        let _ = update(&mut app, Message::CommitRecipient(Field::To));
+        let to = &app.compose.as_ref().unwrap().to;
+        assert_eq!(to.chips, ["sam@b.nl"]);
+        assert!(to.typing.is_empty() && to.suggestions.is_empty());
+    }
+
+    #[test]
+    fn a_comma_keeps_what_was_typed() {
+        let mut app = App {
+            compose: Some(Compose::new(None, String::new(), String::new())),
+            ..App::default()
+        };
+        app.compose.as_mut().unwrap().to.suggestions = vec![person("Sam", &["sam@a.nl"])];
+        let _ = update(
+            &mut app,
+            Message::RecipientInput(Field::To, "x@y.nl,".into()),
+        );
+        assert_eq!(app.compose.as_ref().unwrap().to.chips, ["x@y.nl"]);
     }
 }
