@@ -24,6 +24,8 @@ const OUTLOOK_HOSTS: [&str; 3] = [
 /// Every URL the token may go to starts with this (see `request`).
 const ROOT: &str = "https://outlook.office.com/";
 const API: &str = "https://outlook.office.com/api/v2.0/me";
+/// People search lives only in the beta API.
+const PEOPLE: &str = "https://outlook.office.com/api/beta/me/people";
 const AUTODISCOVER: &str = "https://outlook.office.com/autodiscover/autodiscover.xml";
 const USERS: &str = "https://outlook.office.com/api/v2.0/users";
 /// Between a shared mailbox's address and an id of Outlook's, which never holds it:
@@ -111,6 +113,61 @@ impl Folder {
     /// The depth of the mailbox's own top-level folders: 1 under a shared mailbox's heading.
     pub fn top_depth(&self) -> usize {
         usize::from(self.id.contains(SHARED))
+    }
+}
+
+/// A person from the user's contacts or from the organization's directory.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Contact {
+    pub name: String,
+    pub emails: Vec<String>,
+    pub job: String,
+    pub company: String,
+    pub phones: Vec<String>,
+}
+
+impl Contact {
+    /// Reads a contact (`/contacts`) as well as a person (`/people`): their fields differ a little.
+    fn from_json(value: &Value) -> Self {
+        let strings = |key: &str| -> Vec<String> {
+            value[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    item.as_str()
+                        .or(item["Address"].as_str())
+                        .or(item["Number"].as_str())
+                })
+                .filter(|item| !item.trim().is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let text = |key: &str| value[key].as_str().unwrap_or_default().trim().to_owned();
+        let mut emails = strings("EmailAddresses");
+        emails.extend(strings("ScoredEmailAddresses"));
+        emails.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        let mut phones = strings("BusinessPhones");
+        phones.extend(
+            value["MobilePhone1"]
+                .as_str()
+                .filter(|phone| !phone.is_empty())
+                .map(str::to_owned),
+        );
+        phones.extend(strings("HomePhones"));
+        phones.extend(strings("Phones"));
+        let company = Some(text("CompanyName"))
+            .filter(|company| !company.is_empty())
+            .unwrap_or_else(|| text("Department"));
+        Contact {
+            name: Some(text("DisplayName"))
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| emails.first().cloned().unwrap_or_default()),
+            emails,
+            job: text("JobTitle"),
+            company,
+            phones,
+        }
     }
 }
 
@@ -662,7 +719,10 @@ impl Outlook {
         body: Option<Value>,
     ) -> Result<Value> {
         // The token may only go to the Outlook API. An error, not a panic: that would wreck the session.
-        if !(url.starts_with(&format!("{ROOT}api/v2.0/")) || url == AUTODISCOVER) {
+        if !(url.starts_with(&format!("{ROOT}api/v2.0/"))
+            || url.starts_with(&format!("{PEOPLE}?"))
+            || url == AUTODISCOVER)
+        {
             return Err(format!("not an Outlook API URL: {url}").into());
         }
         let request =
@@ -720,6 +780,38 @@ impl Outlook {
             }
         }
         Ok(folders)
+    }
+
+    /// The user's own contacts, by name.
+    /// shortcut: only the first 500, enough for a personal address book; page when someone has more.
+    pub fn contacts(&mut self) -> Result<Vec<Contact>> {
+        let url = format!(
+            "{API}/contacts?$top=500&$orderby=DisplayName&$select=DisplayName,EmailAddresses,JobTitle,CompanyName,BusinessPhones,MobilePhone1,HomePhones"
+        );
+        let answer = self.request("GET", &url, json!({}), None)?;
+        Ok(answer["value"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(Contact::from_json)
+            .collect())
+    }
+
+    /// People matching `query`, most relevant first: the user's contacts and frequent
+    /// correspondents, and the organization's directory, as Outlook suggests them.
+    pub fn people(&mut self, query: &str) -> Result<Vec<Contact>> {
+        let url = format!(
+            "{PEOPLE}?$search={}&$top=10",
+            encode(&format!("\"{}\"", query.replace('"', "")))
+        );
+        let answer = self.request("GET", &url, json!({}), None)?;
+        Ok(answer["value"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(Contact::from_json)
+            .filter(|person| !person.emails.is_empty())
+            .collect())
     }
 
     /// The shared mailboxes Outlook opens by itself (automapping, with full access), as Outlook
@@ -1345,6 +1437,25 @@ mod tests {
         let script = acquirer_script();
         assert!(script.ends_with("return acquire;})"));
         assert!(!script.contains("__UNSEAL__") && !script.contains("__ASKS_FOR_SIGN_IN__"));
+    }
+
+    #[test]
+    fn reads_contacts_and_people() {
+        let contact = Contact::from_json(&json!({
+            "DisplayName": "Sam Meijer",
+            "EmailAddresses": [{"Name": "Sam", "Address": "sam@firma.nl"}],
+            "CompanyName": "Firma", "BusinessPhones": ["010 123"], "MobilePhone1": "06 1", "HomePhones": []
+        }));
+        assert_eq!(contact.emails, ["sam@firma.nl"]);
+        assert_eq!(contact.phones, ["010 123", "06 1"]);
+        assert_eq!(contact.company, "Firma");
+        let person = Contact::from_json(&json!({
+            "DisplayName": "", "ScoredEmailAddresses": [{"Address": "hans@firma.nl", "RelevanceScore": 8}],
+            "Department": "ICT", "Phones": [{"Type": "Business", "Number": "020 9"}]
+        }));
+        assert_eq!(person.name, "hans@firma.nl");
+        assert_eq!(person.company, "ICT");
+        assert_eq!(person.phones, ["020 9"]);
     }
 
     #[test]

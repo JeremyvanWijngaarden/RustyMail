@@ -1,6 +1,8 @@
 mod browser;
 mod cache;
 mod calendar;
+mod contacts;
+mod dropdown;
 mod html;
 mod notify;
 mod outlook;
@@ -82,6 +84,15 @@ enum Respond {
     Forward,
 }
 
+/// What the rail shows.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum View {
+    #[default]
+    Mail,
+    Calendar,
+    Contacts,
+}
+
 /// Which address line of a compose.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Field {
@@ -97,6 +108,10 @@ enum Field {
 struct Recipients {
     chips: Vec<String>,
     typing: String,
+    /// People matching `typing`, from the directory and the user's contacts.
+    suggestions: Vec<outlook::Contact>,
+    /// The suggested address that Up and Down point at and Enter picks.
+    highlight: usize,
 }
 
 impl Recipients {
@@ -106,7 +121,15 @@ impl Recipients {
             self.chips.extend(outlook::parse_recipients(&self.typing)?);
             self.typing.clear();
         }
+        self.suggestions.clear();
         Ok(())
+    }
+
+    /// The suggested addresses in menu order: per person each of their addresses.
+    fn options(&self) -> impl Iterator<Item = (&outlook::Contact, &String)> {
+        self.suggestions
+            .iter()
+            .flat_map(|person| person.emails.iter().map(move |address| (person, address)))
     }
 
     /// Every address, the typed one too, so nobody has to press Enter before sending.
@@ -209,8 +232,14 @@ struct App {
     attachments: Vec<outlook::Attachment>,
     /// A PDF attachment shown in place of the message body.
     pdf: Option<Pdf>,
-    /// The rail shows the calendar instead of mail.
-    calendar: bool,
+    view: View,
+    /// The user's own contacts, once the contacts view was opened.
+    contacts: Vec<outlook::Contact>,
+    contact_search: String,
+    /// Directory matches for `contact_search`.
+    directory: Vec<outlook::Contact>,
+    /// The contact shown in the details pane.
+    contact: Option<outlook::Contact>,
     /// The settings dialog is open over the app.
     settings: bool,
     settings_section: settings::Section,
@@ -398,7 +427,18 @@ enum Message {
     Sent(Result<(), String>),
     Discard,
     /// The rail: `true` for the calendar, `false` for mail.
-    ShowCalendar(bool),
+    Show(View),
+    Contacts(Result<Vec<outlook::Contact>, String>),
+    ContactSearch(String),
+    /// Directory matches for a contact search.
+    Directory(String, Result<Vec<outlook::Contact>, String>),
+    PickContact(outlook::Contact),
+    /// A new mail to this address.
+    MailTo(String),
+    /// People matching what was typed in an address line.
+    Suggestions(Field, String, Result<Vec<outlook::Contact>, String>),
+    PickSuggestion(Field, String),
+    DismissSuggestions(Field),
     ToggleSettings,
     SettingsSection(settings::Section),
     SetTheme(settings::Theme),
@@ -586,7 +626,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if query.is_empty() {
                 return update(app, Message::ClearSearch);
             }
-            app.calendar = false;
+            app.view = View::Mail;
             app.status = t!("status.searching").into();
             app.searching = Some(query.clone());
             app.mails.clear();
@@ -617,6 +657,10 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 app.settings = false;
                 return Task::none();
             }
+            // Esc closes open address suggestions first.
+            if let Some(field) = suggesting(app) {
+                return update(app, Message::DismissSuggestions(field));
+            }
             // Esc closes a new event or a drag before it touches the search.
             if app.draft.take().is_some()
                 || app.drag.take().is_some()
@@ -633,7 +677,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::FocusSearch => iced::widget::operation::focus(SEARCH_FIELD),
         Message::Archive | Message::Delete => {
             // The Delete key also arrives here, so ignore it while the mail view is hidden.
-            if app.calendar || app.settings {
+            if app.view != View::Mail || app.settings {
                 return Task::none();
             }
             let (Some(session), Some(mail)) = (&app.session, app.open_mail()) else {
@@ -934,7 +978,15 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::batch([body, mark])
         }
         Message::Step(by) => {
-            if app.calendar || app.settings || app.mails.is_empty() {
+            // With suggestions open, Up and Down walk those instead of the mail list.
+            if let Some(field) = suggesting(app)
+                && let Some(recipients) = app.recipients(field)
+            {
+                let last = recipients.options().count().saturating_sub(1);
+                recipients.highlight = recipients.highlight.saturating_add_signed(by).min(last);
+                return Task::none();
+            }
+            if app.view != View::Mail || app.settings || app.mails.is_empty() {
                 return Task::none();
             }
             let index = match app
@@ -1160,17 +1212,36 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             };
             // A comma or semicolon finishes an address, as Enter does.
             match typed.strip_suffix([',', ';']) {
+                // Taken as typed: unlike Enter, it never picks a suggestion.
                 Some(done) => {
                     recipients.typing = done.to_owned();
-                    update(app, Message::CommitRecipient(field))
+                    if let Err(error) = recipients.commit() {
+                        app.status = error;
+                    }
+                    Task::none()
                 }
                 None => {
-                    recipients.typing = typed;
-                    Task::none()
+                    recipients.typing = typed.clone();
+                    recipients.suggestions.clear();
+                    let query = typed.trim().to_owned();
+                    people_search(app, query, move |query, found| {
+                        Message::Suggestions(field, query, found)
+                    })
                 }
             }
         }
         Message::CommitRecipient(field) => {
+            let picked = app.recipients(field).and_then(|recipients| {
+                let highlight = recipients.highlight;
+                recipients
+                    .options()
+                    .nth(highlight)
+                    .filter(|_| !recipients.typing.trim().is_empty())
+                    .map(|(_, address)| address.clone())
+            });
+            if let Some(address) = picked {
+                return update(app, Message::PickSuggestion(field, address));
+            }
             if let Some(recipients) = app.recipients(field)
                 && let Err(error) = recipients.commit()
             {
@@ -1288,7 +1359,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 return Task::none(); // another app's notification
             };
             let mut tasks = vec![window::latest().and_then(window::gain_focus)];
-            app.calendar = false;
+            app.view = View::Mail;
             if let Some(inbox) = app.folders.first().map(|inbox| inbox.id.clone())
                 && (app.folder.as_ref() != Some(&inbox) || app.searching.is_some())
             {
@@ -1377,9 +1448,14 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             app.cache_bytes = cache::size();
             Task::none()
         }
-        Message::ShowCalendar(calendar) => {
-            app.calendar = calendar;
-            if !calendar {
+        Message::Show(view) => {
+            app.view = view;
+            if view == View::Contacts && app.contacts.is_empty() {
+                return app.session.as_ref().map_or_else(Task::none, |session| {
+                    Task::perform(session.run(|outlook| outlook.contacts()), Message::Contacts)
+                });
+            }
+            if view != View::Calendar {
                 return Task::none();
             }
             let scroll = iced::widget::operation::scroll_to(
@@ -1401,6 +1477,67 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 None => Task::batch([scroll, load_events(app)]),
                 Some(_) => scroll,
             }
+        }
+        Message::Contacts(found) => {
+            match found {
+                Ok(contacts) => app.contacts = contacts,
+                Err(error) => app.status = t!("status.error", error = error).into(),
+            }
+            Task::none()
+        }
+        Message::ContactSearch(query) => {
+            app.contact_search = query.clone();
+            app.directory.clear();
+            people_search(app, query, |query, found| Message::Directory(query, found))
+        }
+        Message::Directory(query, found) => {
+            if query == app.contact_search {
+                match found {
+                    Ok(found) => app.directory = found,
+                    Err(error) => app.status = t!("status.error", error = error).into(),
+                }
+            }
+            Task::none()
+        }
+        Message::PickContact(contact) => {
+            app.contact = Some(contact);
+            Task::none()
+        }
+        Message::MailTo(address) => {
+            app.view = View::Mail;
+            let compose = app
+                .compose
+                .get_or_insert_with(|| Compose::new(None, String::new(), String::new()));
+            if compose.answers.is_none() && !compose.to.chips.contains(&address) {
+                compose.to.chips.push(address);
+            }
+            Task::none()
+        }
+        Message::Suggestions(field, query, found) => {
+            if let Some(recipients) = app.recipients(field)
+                && recipients.typing.trim() == query
+            {
+                // A failed search just shows nothing: typing the address still works.
+                recipients.suggestions = found.unwrap_or_default();
+                recipients.highlight = 0;
+            }
+            Task::none()
+        }
+        Message::DismissSuggestions(field) => {
+            if let Some(recipients) = app.recipients(field) {
+                recipients.suggestions.clear();
+            }
+            Task::none()
+        }
+        Message::PickSuggestion(field, address) => {
+            if let Some(recipients) = app.recipients(field) {
+                if !recipients.chips.contains(&address) {
+                    recipients.chips.push(address);
+                }
+                recipients.typing.clear();
+                recipients.suggestions.clear();
+            }
+            Task::none()
         }
         Message::Calendars(found) => match found {
             Ok(calendars) => {
@@ -1777,22 +1914,26 @@ fn view(app: &App) -> Element<'_, Message> {
         (None, None) => empty_pane(icons::MAIL, t!("reading.pick"), c),
     };
 
-    let panes = if app.calendar {
-        row![
+    let panes = match app.view {
+        View::Calendar => row![
             calendar::sidebar(app, c),
             vline(),
             calendar::grid(app, c),
             vline(),
             calendar::details(app, c),
-        ]
-    } else {
-        row![
+        ],
+        View::Contacts => row![
+            contacts::list(app, c),
+            vline(),
+            pane_fill(contacts::details(app, c), c),
+        ],
+        View::Mail => row![
             sidebar_view(app, c),
             vline(),
             list_view(app, c),
             vline(),
             pane_fill(reading, c),
-        ]
+        ],
     };
     let content = column![
         header,
@@ -1808,7 +1949,7 @@ fn view(app: &App) -> Element<'_, Message> {
     match app
         .draft
         .as_ref()
-        .filter(|draft| app.calendar && !draft.quick)
+        .filter(|draft| app.view == View::Calendar && !draft.quick)
     {
         Some(draft) => stack![content, resize_edges(), calendar::dialog(app, draft, c)].into(),
         None => stack![content, resize_edges()].into(),
@@ -1839,8 +1980,8 @@ fn rail_view(app: &App, c: Colors) -> Element<'_, Message> {
         .folders
         .first()
         .map_or(0, |inbox| inbox.unread_item_count);
-    let item = |paths: &'static str, label: Cow<'static, str>, calendar: bool, badge: u32| {
-        let chosen = app.calendar == calendar;
+    let item = |paths: &'static str, label: Cow<'static, str>, view: View, badge: u32| {
+        let chosen = app.view == view;
         let tint = if chosen { c.accent } else { c.muted };
         let tile = button(
             container(
@@ -1860,7 +2001,7 @@ fn rail_view(app: &App, c: Colors) -> Element<'_, Message> {
         .height(52)
         .padding(0)
         .style(style::rail_button(c, chosen))
-        .on_press(Message::ShowCalendar(calendar));
+        .on_press(Message::Show(view));
         if badge == 0 {
             return Element::from(tile);
         }
@@ -1884,8 +2025,9 @@ fn rail_view(app: &App, c: Colors) -> Element<'_, Message> {
     };
     container(
         column![
-            item(icons::MAIL, t!("rail.mail"), false, unread),
-            item(icons::CALENDAR, t!("rail.calendar"), true, 0),
+            item(icons::MAIL, t!("rail.mail"), View::Mail, unread),
+            item(icons::CALENDAR, t!("rail.calendar"), View::Calendar, 0),
+            item(icons::PEOPLE, t!("rail.contacts"), View::Contacts, 0),
             space::vertical(),
             tooltip(
                 button(
@@ -2328,8 +2470,10 @@ fn notify_new_mail(app: &mut App, arrived: Vec<Mail>) -> Task<Message> {
     app.seen = Some(newest.received().to_owned());
     cache::save_seen(newest.received());
     let inbox = app.folders.first().map(|inbox| &inbox.id);
-    let watching =
-        app.focused && !app.calendar && app.searching.is_none() && app.folder.as_ref() == inbox;
+    let watching = app.focused
+        && app.view == View::Mail
+        && app.searching.is_none()
+        && app.folder.as_ref() == inbox;
     let unread: Vec<Mail> = arrived.into_iter().filter(|mail| !mail.is_read).collect();
     if first_count || watching || !app.prefs.notifications || unread.is_empty() {
         return Task::none();
@@ -2695,6 +2839,36 @@ fn plain_spans(text: &str) -> Vec<html::Span> {
         text: text.to_owned(),
         ..html::Span::default()
     }]
+}
+
+/// The address line whose suggestions are open, if any.
+fn suggesting(app: &mut App) -> Option<Field> {
+    [Field::To, Field::Cc, Field::Bcc, Field::Attendees]
+        .into_iter()
+        .find(|&field| {
+            app.recipients(field)
+                .is_some_and(|recipients| !recipients.suggestions.is_empty())
+        })
+}
+
+/// Asks the directory for people matching `query`, from two letters on.
+/// shortcut: one request per keystroke, stale answers dropped by the receiver; debounce if it lags.
+fn people_search(
+    app: &App,
+    query: String,
+    done: impl Fn(String, Result<Vec<outlook::Contact>, String>) -> Message + Send + 'static,
+) -> Task<Message> {
+    let Some(session) = &app.session else {
+        return Task::none();
+    };
+    if query.chars().count() < 2 {
+        return Task::none();
+    }
+    let asked = query.clone();
+    Task::perform(
+        session.run(move |outlook| outlook.people(&asked)),
+        move |found| done(query.clone(), found),
+    )
 }
 
 /// Fetches the folder list, shared mailboxes included; `Folders` shows it.
@@ -3166,10 +3340,42 @@ fn recipients_view(
         } else {
             Length::Fixed(220.0)
         });
-    row(chips.chain(std::iter::once(input.into())))
+    let line = row(chips.chain(std::iter::once(input.into())))
         .spacing(6)
         .width(Length::Fill)
-        .wrap()
+        .wrap();
+    if recipients.suggestions.is_empty() || recipients.typing.trim().is_empty() || !editable {
+        return dropdown::dropdown(line, None).into();
+    }
+    let suggestions = recipients
+        .options()
+        .enumerate()
+        .map(|(index, (person, address))| {
+            button(
+                row![
+                    style::avatar(&person.name, 24.0),
+                    column![
+                        text(&person.name).size(13),
+                        text(address).size(11.5).color(c.muted),
+                    ],
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([4, 8])
+            .style(style::row_button(c, index == recipients.highlight, 6.0))
+            .on_press(Message::PickSuggestion(field, address.clone()))
+            .into()
+        });
+    // Floats over the fields below, as Outlook's suggestions do.
+    let menu = container(scrollable(column(suggestions).spacing(1)))
+        .max_width(420)
+        .max_height(360)
+        .padding(4)
+        .style(style::floating(c, c.panel, 8.0));
+    dropdown::dropdown(line, Some(menu.into()))
+        .on_dismiss(Message::DismissSuggestions(field))
         .into()
 }
 
@@ -3679,5 +3885,54 @@ mod background_tests {
             shown_background(&frame([0x8a, 0xbf, 0xc7]), false),
             Some([0x8a, 0xbf, 0xc7])
         );
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn person(name: &str, emails: &[&str]) -> outlook::Contact {
+        outlook::Contact {
+            name: name.into(),
+            emails: emails.iter().map(|email| email.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn arrows_walk_the_suggestions_and_enter_picks_one() {
+        let mut app = App {
+            compose: Some(Compose::new(None, String::new(), String::new())),
+            ..App::default()
+        };
+        let to = &mut app.compose.as_mut().unwrap().to;
+        to.typing = "sa".into();
+        to.suggestions = vec![
+            person("Sam", &["sam@a.nl", "sam@b.nl"]),
+            person("Sanne", &["sanne@a.nl"]),
+        ];
+        for by in [1, 1, 1, -1] {
+            let _ = update(&mut app, Message::Step(by));
+        }
+        assert_eq!(app.compose.as_ref().unwrap().to.highlight, 1);
+        let _ = update(&mut app, Message::CommitRecipient(Field::To));
+        let to = &app.compose.as_ref().unwrap().to;
+        assert_eq!(to.chips, ["sam@b.nl"]);
+        assert!(to.typing.is_empty() && to.suggestions.is_empty());
+    }
+
+    #[test]
+    fn a_comma_keeps_what_was_typed() {
+        let mut app = App {
+            compose: Some(Compose::new(None, String::new(), String::new())),
+            ..App::default()
+        };
+        app.compose.as_mut().unwrap().to.suggestions = vec![person("Sam", &["sam@a.nl"])];
+        let _ = update(
+            &mut app,
+            Message::RecipientInput(Field::To, "x@y.nl,".into()),
+        );
+        assert_eq!(app.compose.as_ref().unwrap().to.chips, ["x@y.nl"]);
     }
 }
