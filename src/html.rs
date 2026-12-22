@@ -181,7 +181,12 @@ impl Renderer {
                         .filter(|_| drawn)
                         .or(border)
                 }
-                "font-size" => self.style.size = parse_size(&value).or(self.style.size),
+                // A zero-height first line makes cosmic-text loop forever, freezing the app.
+                "font-size" => {
+                    self.style.size = parse_size(&value)
+                        .filter(|size| size.is_finite() && *size > 0.0)
+                        .or(self.style.size)
+                }
                 "font-weight" => {
                     self.style.bold = value == "bold" || value.parse().is_ok_and(|w: u16| w >= 600)
                 }
@@ -470,6 +475,15 @@ mod tests {
         assert_eq!(plain.frames.len(), 1);
         let none = render("<table><tr><td style=\"border:0 solid #ed3135\">x</td></tr></table>");
         assert!(none[0].frames.is_empty());
+    }
+
+    #[test]
+    fn ignores_font_sizes_that_freeze_the_layout() {
+        for size in ["0px", "0pt", "-1px", "NaNpx", "infpx"] {
+            let spans = render(&format!("<div style=\"font-size:{size}\">a</div><p>b</p>"));
+            assert_eq!(plain(&spans), "a\n\nb");
+            assert!(spans.iter().all(|span| span.size.is_none()), "{size}");
+        }
     }
 
     #[test]
