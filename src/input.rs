@@ -4,11 +4,12 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId, KeyBinding, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
-    actions, div, fill, hsla, point, prelude::*, px, relative, size,
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId,
+    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
+    Pixels, Point, ScrollHandle, SharedString, Style, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WrappedLine, actions, div, fill, hsla, point, prelude::*, px, relative,
+    size,
 };
 
 actions!(
@@ -77,9 +78,17 @@ pub struct Input {
     marked: Option<Range<usize>>,
     /// The last frame's layout, one entry per line the user typed, for mouse and arrow keys.
     lines: Vec<WrappedLine>,
+    /// Where the text is drawn: the field's place, moved left by `shift`.
     bounds: Option<Bounds<Pixels>>,
     line_height: Pixels,
     selecting: bool,
+    /// For the scrolling container around a multiline field to track, so that the field can
+    /// keep its cursor in view.
+    pub scroll: ScrollHandle,
+    /// The cursor the container was last scrolled to.
+    revealed: usize,
+    /// How far a one-line field's text is moved left to keep its cursor in view.
+    shift: Pixels,
 }
 
 impl EventEmitter<InputEvent> for Input {}
@@ -102,6 +111,9 @@ impl Input {
             bounds: None,
             line_height: px(0.),
             selecting: false,
+            scroll: ScrollHandle::new(),
+            revealed: 0,
+            shift: px(0.),
         }
     }
 
@@ -113,6 +125,8 @@ impl Input {
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.text = text.to_owned();
         self.selected = text.len()..text.len();
+        // Text from outside is read from its start: no scrolling to the cursor.
+        self.revealed = text.len();
         self.marked = None;
         self.lines.clear();
         cx.notify();
@@ -539,6 +553,8 @@ struct TextElement {
 }
 
 struct Painted {
+    /// Where the text starts: left of the field when a one-line field is scrolled.
+    origin: Point<Pixels>,
     lines: Vec<WrappedLine>,
     cursor: Option<PaintQuad>,
     selection: Vec<PaintQuad>,
@@ -657,17 +673,36 @@ impl Element for TextElement {
                 .unwrap_or_default()
         };
         let (lines, kept) = (shape(window), shape(window));
-        self.input.update(cx, |input, _| {
+        let origin = self.input.update(cx, |input, _| {
             // The placeholder is no text: positions come from the (empty) text itself.
             input.lines = match input.text.is_empty() {
                 true => Vec::new(),
                 false => kept,
             };
-            input.bounds = Some(bounds);
             input.line_height = line_height;
+            let cursor = input.position(input.cursor());
+            if !multiline {
+                let shown = cursor.x - input.shift;
+                input.shift -= nudge(shown, shown + px(2.), px(0.), bounds.size.width);
+            } else if input.cursor() != input.revealed {
+                input.revealed = input.cursor();
+                let view = input.scroll.bounds();
+                let top = bounds.origin.y + cursor.y;
+                let by = nudge(top, top + line_height, view.top(), view.bottom());
+                // No height: nothing tracks the handle.
+                if view.size.height > px(0.) && by != px(0.) {
+                    let offset = input.scroll.offset();
+                    input.scroll.set_offset(point(offset.x, offset.y + by));
+                    // This frame is already laid out; the next one shows the new place.
+                    window.on_next_frame(|window, _| window.refresh());
+                }
+            }
+            let origin = point(bounds.origin.x - input.shift, bounds.origin.y);
+            input.bounds = Some(Bounds::new(origin, bounds.size));
+            origin
         });
         let input = self.input.read(cx);
-        let at = |index| bounds.origin + input.position(index);
+        let at = |index| origin + input.position(index);
         let cursor = fill(
             Bounds::new(at(input.cursor()), size(px(1.5), line_height)),
             color,
@@ -696,6 +731,7 @@ impl Element for TextElement {
         }
         selection.extend(row.map(|row| highlight(row, line_height)));
         Painted {
+            origin,
             lines,
             cursor: input.selected.is_empty().then_some(cursor),
             selection,
@@ -715,23 +751,26 @@ impl Element for TextElement {
         let focus = self.input.read(cx).focus.clone();
         window.handle_input(
             &focus,
-            ElementInputHandler::new(bounds, self.input.clone()),
+            ElementInputHandler::new(Bounds::new(painted.origin, bounds.size), self.input.clone()),
             cx,
         );
-        for quad in painted.selection.drain(..) {
-            window.paint_quad(quad);
-        }
-        let line_height = window.line_height();
-        let mut origin = bounds.origin;
-        for line in &painted.lines {
-            let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
-            origin.y += line.size(line_height).height;
-        }
-        if focus.is_focused(window)
-            && let Some(cursor) = painted.cursor.take()
-        {
-            window.paint_quad(cursor);
-        }
+        // Text scrolled out of a one-line field stays out of sight.
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for quad in painted.selection.drain(..) {
+                window.paint_quad(quad);
+            }
+            let line_height = window.line_height();
+            let mut origin = painted.origin;
+            for line in &painted.lines {
+                let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
+                origin.y += line.size(line_height).height;
+            }
+            if focus.is_focused(window)
+                && let Some(cursor) = painted.cursor.take()
+            {
+                window.paint_quad(cursor);
+            }
+        });
     }
 }
 
@@ -740,6 +779,17 @@ fn highlight((start, end): (Point<Pixels>, Pixels), line_height: Pixels) -> Pain
         Bounds::from_corners(start, point(end, start.y + line_height)),
         hsla(0.6, 0.7, 0.55, 0.3),
     )
+}
+
+/// How far to move something lying at `from..to` to bring it within `low..high`.
+fn nudge(from: Pixels, to: Pixels, low: Pixels, high: Pixels) -> Pixels {
+    if from < low {
+        low - from
+    } else if to > high {
+        high - to
+    } else {
+        px(0.)
+    }
 }
 
 /// Input methods count in UTF-16 units; Rust strings in bytes.
@@ -756,6 +806,16 @@ fn byte_at_utf16(text: &str, offset: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use gpui::px;
+
+    #[test]
+    fn nudges_only_what_is_out_of_view() {
+        let nudge = |from, to| super::nudge(px(from), px(to), px(100.), px(200.));
+        assert_eq!(nudge(120., 140.), px(0.));
+        assert_eq!(nudge(90., 110.), px(10.));
+        assert_eq!(nudge(190., 210.), px(-10.));
+    }
+
     #[test]
     fn utf16_offsets_land_on_characters() {
         let text = "aé😀b";

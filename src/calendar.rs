@@ -2031,6 +2031,7 @@ fn dialog(root: &Root, draft: &Draft, c: Colors, cx: &mut Context<Root>) -> Div 
                     .id("draft-description-box")
                     .h(px(140.))
                     .overflow_y_scroll()
+                    .track_scroll(&root.field(DRAFT_DESCRIPTION).read(cx).scroll)
                     .px(px(12.))
                     .py(px(10.))
                     .rounded(px(8.))
