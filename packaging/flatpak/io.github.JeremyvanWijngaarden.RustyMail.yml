@@ -1,4 +1,5 @@
-# Packs the release binary (built on Ubuntu 22.04, needs only libc) instead of building from source.
+# Packs the release binary (built on Ubuntu 22.04) instead of building from source; what it links
+# and loads besides libc (xcb, xkbcommon, Wayland, Vulkan) comes with the runtime.
 # Not for Flathub: it starts the host's browser through flatpak-spawn (src/browser.rs).
 app-id: io.github.JeremyvanWijngaarden.RustyMail
 runtime: org.freedesktop.Platform
