@@ -1,19 +1,17 @@
 //! The calendar from the design: a sidebar with a small month and the calendars, a time grid, and the open event.
 
 use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
-use iced::widget::{
-    button, column, container, mouse_area, opaque, pin, responsive, row, rule, scrollable, space,
-    stack, text, text_editor, text_input, toggler,
-};
-use iced::{Alignment, Color, Element, Length, Padding, font, mouse};
 use rust_i18n::t;
 
-use crate::outlook::{self, Calendar, Event, NewEvent};
-use crate::style::{self, Colors, MONO, SANS, icon, icons, weight};
-use crate::{
-    App, Field, Message, Recipients, body_view, empty_pane, icon_button, outline_button,
-    recipients_view,
+use gpui::{
+    AnyElement, Context, CursorStyle, Div, ElementId, FontWeight, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, SharedString, Stateful, Window, div, prelude::*, px, relative,
 };
+
+use crate::outlook::{self, Calendar, Event, NewEvent};
+use crate::style::{self, Color, Colors, MONO, icon, icons};
+use crate::ui::{Root, empty_pane, hline, icon_button, on, outline_button, vline};
+use crate::{App, Field, Message, Recipients, View, compose, mail};
 
 /// Pixels per hour in the time grid.
 const HOUR: f32 = 68.0;
@@ -113,7 +111,7 @@ pub struct Draft {
     pub teams: bool,
     pub location: String,
     pub attendees: Recipients,
-    pub description: text_editor::Content,
+    pub description: String,
     repeat: usize,
     reminder: usize,
     show_as: usize,
@@ -134,7 +132,7 @@ pub enum Edit {
     AllDay(bool),
     Teams(bool),
     Location(String),
-    Description(text_editor::Action),
+    Description(String),
     NextRepeat,
     NextReminder,
     NextShowAs,
@@ -160,7 +158,7 @@ impl Draft {
             teams: false,
             location: String::new(),
             attendees: Recipients::default(),
-            description: text_editor::Content::new(),
+            description: String::new(),
             repeat: 0,
             reminder: 2,
             show_as: 0,
@@ -189,7 +187,7 @@ impl Draft {
         draft.teams = detail.join_url.is_some();
         draft.location = event.location().to_owned();
         draft.attendees.chips = detail.addresses.clone();
-        draft.description = text_editor::Content::with_text(&crate::html::plain(&detail.note));
+        draft.description = crate::html::plain(&detail.note);
         let reminder = event
             .is_reminder_on
             .then_some(event.reminder_minutes_before_start);
@@ -214,7 +212,7 @@ impl Draft {
             Edit::AllDay(all_day) => self.all_day = all_day,
             Edit::Teams(teams) => self.teams = teams,
             Edit::Location(location) => self.location = location,
-            Edit::Description(action) => self.description.perform(action),
+            Edit::Description(action) => self.description = action,
             Edit::NextRepeat => self.repeat = (self.repeat + 1) % REPEATS.len(),
             Edit::NextReminder => self.reminder = (self.reminder + 1) % REMINDERS.len(),
             Edit::NextShowAs => self.show_as = (self.show_as + 1) % SHOW_AS.len(),
@@ -265,7 +263,7 @@ impl Draft {
                 self.location.trim().to_owned()
             },
             attendees: self.attendees.all()?,
-            description: self.description.text().trim_end().to_owned(),
+            description: self.description.trim_end().to_owned(),
             repeat: REPEATS[self.repeat],
             reminder: REMINDERS[self.reminder],
             show_as: SHOW_AS[self.show_as],
@@ -309,568 +307,10 @@ impl Draft {
     }
 }
 
-/// (background, text) of an event in the calendar it belongs to.
-fn tint(c: Colors, event: &Event) -> (Color, Color) {
-    if event.is_cancelled {
-        (c.panel2, c.muted)
-    } else {
-        c.events[event.calendar % c.events.len()]
-    }
-}
-
 fn visible(app: &App) -> impl Iterator<Item = &Event> {
     app.events
         .iter()
         .filter(|event| !app.hidden_calendars.contains(&event.calendar))
-}
-
-pub fn sidebar(app: &App, c: Colors) -> Element<'_, Message> {
-    let new_event = button(
-        row![
-            icon(icons::PLUS, 16.0, c.on_accent),
-            text(t!("calendar.new_event")).font(weight(SANS, font::Weight::Semibold)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .height(Length::Fill),
-    )
-    .height(38)
-    .width(Length::Fill)
-    .padding([0, 12])
-    .style(style::accent_button(c))
-    .on_press(Message::NewEvent);
-
-    let month = app.month;
-    let month_head = row![
-        text(format!("{} {}", outlook::long_month(month), month.year()))
-            .font(weight(SANS, font::Weight::Semibold)),
-        space::horizontal(),
-        icon_button(
-            icons::CHEVRON_LEFT,
-            t!("calendar.previous_month"),
-            month
-                .checked_sub_months(chrono::Months::new(1))
-                .map(Message::ShowMonth),
-            c
-        ),
-        icon_button(
-            icons::CHEVRON_RIGHT,
-            t!("calendar.next_month"),
-            month
-                .checked_add_months(chrono::Months::new(1))
-                .map(Message::ShowMonth),
-            c
-        ),
-    ]
-    .align_y(Alignment::Center)
-    .padding(Padding {
-        top: 2.0,
-        right: 0.0,
-        bottom: 8.0,
-        left: 4.0,
-    });
-
-    let calendars = column(app.calendars.iter().enumerate().map(|(index, calendar)| {
-        let swatch = style::SWATCHES[index % style::SWATCHES.len()];
-        let check: Element<'_, Message> = if app.hidden_calendars.contains(&index) {
-            container(space())
-                .width(14)
-                .height(14)
-                .style(style::boxed(iced::Color::TRANSPARENT, c, 4.0))
-                .into()
-        } else {
-            container(icon(icons::CHECK, 10.0, iced::Color::WHITE))
-                .center(14)
-                .style(style::rounded(swatch, 4.0))
-                .into()
-        };
-        button(
-            row![check, text(&calendar.name).wrapping(text::Wrapping::None)]
-                .spacing(10)
-                .align_y(Alignment::Center)
-                .height(Length::Fill),
-        )
-        .height(30)
-        .width(Length::Fill)
-        .padding([0, 10])
-        .style(style::row_button(c, false, 7.0))
-        .on_press(Message::ToggleCalendar(index))
-        .into()
-    }));
-
-    container(column![
-        new_event,
-        space().height(16),
-        month_head,
-        mini_month(app, c),
-        container(
-            text(t!("calendar.my_calendars"))
-                .size(11)
-                .font(MONO)
-                .color(c.muted)
-        )
-        .padding(Padding {
-            top: 22.0,
-            right: 10.0,
-            bottom: 6.0,
-            left: 10.0
-        }),
-        scrollable(calendars).height(Length::Fill),
-    ])
-    .width(260)
-    .height(Length::Fill)
-    .padding([14, 12])
-    .style(style::pane(c.panel2, c))
-    .into()
-}
-
-/// The month with week numbers: today filled, the days the grid shows tinted.
-fn mini_month(app: &App, c: Colors) -> Element<'_, Message> {
-    let today = Local::now().date_naive();
-    let first_shown = app.range.first(app.day);
-    let last_shown = first_shown + Days::new(app.range.count() - 1);
-    let label = |value: String| {
-        text(value)
-            .size(10)
-            .font(MONO)
-            .color(c.muted)
-            .width(Length::Fill)
-            .align_x(Alignment::Center)
-    };
-    let mut head = vec![label(t!("calendar.week_short").into()).into()];
-    head.extend(
-        t!("date.days")
-            .split(',')
-            .map(|day| label(day.to_owned()).into()),
-    );
-    let mut weeks = vec![row(head).spacing(2).into()];
-
-    let mut monday = outlook::monday_of(app.month);
-    while monday.month() == app.month.month() || monday < app.month {
-        let mut cells = vec![
-            container(label(monday.iso_week().week().to_string()))
-                .center_y(26)
-                .into(),
-        ];
-        for offset in 0..7 {
-            let day = monday + Days::new(offset);
-            let (fill, color, bold) = if day == today {
-                (Some(c.accent), c.on_accent, true)
-            } else if app.range != Range::Month && (first_shown..=last_shown).contains(&day) {
-                (Some(c.accent_soft), c.text, false)
-            } else if day.month() != app.month.month() {
-                (None, c.muted, false)
-            } else {
-                (None, c.text, false)
-            };
-            let number = text(day.day().to_string())
-                .size(12)
-                .color(color)
-                .font(if bold {
-                    weight(SANS, font::Weight::Bold)
-                } else {
-                    SANS
-                });
-            cells.push(
-                button(container(number).center(Length::Fill))
-                    .width(Length::Fill)
-                    .height(26)
-                    .padding(0)
-                    .style(style::cell_button(c, fill))
-                    .on_press(Message::GoTo(day))
-                    .into(),
-            );
-        }
-        weeks.push(row(cells).spacing(2).into());
-        monday = monday + Days::new(7);
-    }
-    column(weeks).spacing(2).into()
-}
-
-pub fn grid(app: &App, c: Colors) -> Element<'_, Message> {
-    let today = Local::now().date_naive();
-    let first = app.range.first(app.day);
-    let dates: Vec<NaiveDate> = (0..app.range.count())
-        .map(|i| first + Days::new(i))
-        .collect();
-    let last = dates[dates.len() - 1];
-    let (previous, next) = match app.range {
-        Range::Day => (t!("calendar.previous_day"), t!("calendar.next_day")),
-        Range::Month => (t!("calendar.previous_month"), t!("calendar.next_month")),
-        _ => (t!("calendar.previous"), t!("calendar.next")),
-    };
-    let (title, week) = match app.range {
-        Range::Month => (
-            format!("{} {}", outlook::long_month(app.day), app.day.year()),
-            String::new(),
-        ),
-        _ => (
-            outlook::range_title(first, last),
-            t!("calendar.week_number", number = first.iso_week().week()).into(),
-        ),
-    };
-
-    let tab = |range: Range, label| {
-        let chosen = app.range == range;
-        button(
-            text(label)
-                .size(12.5)
-                .color(if chosen { c.text } else { c.muted })
-                .font(if chosen {
-                    weight(SANS, font::Weight::Semibold)
-                } else {
-                    SANS
-                }),
-        )
-        .height(26)
-        .padding([4, 10])
-        .style(style::tab_button(c, chosen))
-        .on_press(Message::ShowRange(range))
-    };
-    let tabs = container(
-        row![
-            tab(Range::Day, t!("calendar.day")),
-            tab(Range::WorkWeek, t!("calendar.work_week")),
-            tab(Range::Week, t!("calendar.week")),
-            tab(Range::Month, t!("calendar.month")),
-        ]
-        .spacing(2),
-    )
-    .padding(2)
-    .style(style::boxed(c.panel2, c, 8.0));
-
-    let toolbar = row![
-        outline_button(
-            icons::CALENDAR,
-            t!("calendar.today"),
-            Some(Message::GoTo(today)),
-            c
-        ),
-        row![
-            icon_button(
-                icons::CHEVRON_LEFT,
-                previous,
-                Some(Message::GoTo(app.range.shift(app.day, false))),
-                c
-            ),
-            icon_button(
-                icons::CHEVRON_RIGHT,
-                next,
-                Some(Message::GoTo(app.range.shift(app.day, true))),
-                c
-            ),
-        ],
-        container(
-            row![
-                text(title)
-                    .size(16)
-                    .font(weight(SANS, font::Weight::Bold))
-                    .wrapping(text::Wrapping::None),
-                text(week)
-                    .size(11)
-                    .font(MONO)
-                    .color(c.muted)
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        ),
-        space::horizontal(),
-        tabs,
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-    let toolbar = container(toolbar).center_y(52).padding([0, 16]);
-
-    let line = || rule::horizontal(1).style(style::line(c));
-    if app.range == Range::Month {
-        return container(column![toolbar, line(), month_view(app, &dates, c)])
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(style::pane(c.panel, c))
-            .into();
-    }
-    let vline = || rule::vertical(1).style(style::line(c));
-    // Every day column starts with a line, like the design's border-left.
-    let columns = |cell: &dyn Fn(NaiveDate) -> Element<'static, Message>| {
-        let mut cells: Vec<Element<'_, Message>> = vec![space().width(GUTTER).into()];
-        for &date in &dates {
-            cells.push(vline().into());
-            cells.push(cell(date));
-        }
-        cells
-    };
-
-    let day_head = row(columns(&|date| {
-        container(
-            column![
-                text(outlook::weekday(date))
-                    .size(11)
-                    .font(MONO)
-                    .color(c.muted),
-                text(date.day().to_string())
-                    .size(20)
-                    .font(weight(SANS, font::Weight::Semibold))
-                    .color(if date == today { c.accent } else { c.text }),
-            ]
-            .spacing(0),
-        )
-        .padding([8, 10])
-        .width(Length::Fill)
-        .into()
-    }))
-    .height(Length::Shrink);
-
-    let all_day: Vec<&Event> = visible(app).filter(|event| event.is_all_day).collect();
-    let mut all_day_row: Vec<Element<'_, Message>> = vec![
-        container(
-            text(t!("calendar.all_day"))
-                .size(10)
-                .font(MONO)
-                .color(c.muted),
-        )
-        .width(GUTTER)
-        .align_right(GUTTER)
-        .padding(Padding {
-            top: 8.0,
-            right: 8.0,
-            bottom: 8.0,
-            left: 0.0,
-        })
-        .into(),
-    ];
-    for &date in &dates {
-        let chips = all_day.iter().filter(|event| {
-            event.day().is_some_and(|start| start <= date)
-                && event.last_day().is_some_and(|end| date <= end)
-        });
-        all_day_row.push(vline().into());
-        all_day_row.push(
-            column(chips.map(|event| {
-                let (background, foreground) = tint(c, event);
-                button(
-                    container(
-                        text(event.subject())
-                            .size(12)
-                            .font(weight(SANS, font::Weight::Semibold))
-                            .color(foreground)
-                            .wrapping(text::Wrapping::None),
-                    )
-                    .width(Length::Fill)
-                    .clip(true),
-                )
-                .width(Length::Fill)
-                .height(22)
-                .padding([3, 8])
-                .style(style::event_button(
-                    c,
-                    background,
-                    app.event.as_ref() == Some(&event.id),
-                ))
-                .on_press(Message::OpenEvent(event.id.clone()))
-                .into()
-            }))
-            .spacing(2)
-            .padding(4)
-            .width(Length::Fill)
-            .into(),
-        );
-    }
-
-    let total = HOUR * 24.0;
-    let body = responsive(move |size| {
-        let gutter = stack((1..24).map(|hour| {
-            pin(container(
-                text(format!("{hour:02}:00"))
-                    .size(10.5)
-                    .font(MONO)
-                    .color(c.muted),
-            )
-            .width(GUTTER - 8.0)
-            .align_right(GUTTER - 8.0))
-            .y(hour as f32 * HOUR - 7.0)
-            .into()
-        }))
-        .width(GUTTER)
-        .height(total);
-        let pill = moved(app).map(|(_, start, _)| {
-            pin(container(
-                text(start.format("%H:%M").to_string())
-                    .size(10.5)
-                    .color(c.on_accent),
-            )
-            .center(Length::Fixed(18.0))
-            .width(46)
-            .style(style::rounded(c.accent, 5.0)))
-            .x(4)
-            .y((start.hour() as f32 + start.minute() as f32 / 60.0) * HOUR - 9.0)
-        });
-        let gutter = stack![gutter].push(pill).width(GUTTER).height(total);
-        let mut columns: Vec<Element<'_, Message>> = vec![gutter.into()];
-        for &date in &dates {
-            columns.push(rule::vertical(1).style(style::line(c)).into());
-            columns.push(day_column(app, date, c));
-        }
-        let mut layers: Vec<Element<'_, Message>> = vec![row(columns).height(total).into()];
-        // The card floats beside its day, or before it where the grid ends.
-        if let Some(draft) = app.draft.as_ref().filter(|draft| draft.quick)
-            && let Ok((start, _)) = draft.times()
-            && let Some(index) = dates.iter().position(|&date| date == start.date())
-        {
-            let count = dates.len() as f32;
-            let column_width = (size.width - GUTTER - count) / count;
-            let left = GUTTER + index as f32 * (column_width + 1.0) + 1.0;
-            let x = if left + column_width + 330.0 <= size.width {
-                left + column_width + 10.0
-            } else {
-                (left - 330.0).max(0.0)
-            };
-            let y = (start.hour() as f32 + start.minute() as f32 / 60.0) * HOUR;
-            layers.push(
-                pin(quick_card(draft, c))
-                    .x(x)
-                    .y(y.min(total - 330.0))
-                    .into(),
-            );
-        }
-        scrollable(stack(layers).width(Length::Fill).height(total))
-            .id(GRID)
-            .height(Length::Fill)
-            .into()
-    });
-
-    let grid = container(column![
-        toolbar,
-        line(),
-        day_head,
-        line(),
-        row(all_day_row).height(Length::Shrink),
-        line(),
-        body,
-    ])
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(style::pane(c.panel, c));
-    // Always a stack: wrapping the grid only while dragging would reset its scroll to 00:00.
-    let toast = moved(app).map(|(event, start, _)| move_toast(app, event, start, c));
-    stack![grid].push(toast).into()
-}
-
-/// "Moving Approval workflow test to do 13:00 · 2 attendees get an update", with Esc and Alt.
-fn move_toast<'a>(
-    app: &'a App,
-    event: &'a Event,
-    start: NaiveDateTime,
-    c: Colors,
-) -> Element<'a, Message> {
-    let key = |name: &'static str, label| {
-        row![
-            container(text(name).size(11).font(MONO).color(c.muted))
-                .padding([3, 6])
-                .style(style::boxed(c.panel2, c, 5.0)),
-            text(label).size(12).color(c.muted),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-    };
-    let attendees = app
-        .event_detail
-        .as_ref()
-        .filter(|(id, _)| *id == event.id)
-        .map_or(0, |(_, detail)| detail.attendees.len().saturating_sub(1));
-    let doing = match (app.alt_held, app.moving.as_ref().map(|moving| moving.part)) {
-        (true, _) => t!("calendar.copying"),
-        (_, Some(Part::Body)) => t!("calendar.moving"),
-        _ => t!("calendar.resizing"),
-    };
-    let when = format!(
-        "{} {}",
-        outlook::weekday(start.date()),
-        start.format("%H:%M")
-    );
-    let mut parts = row![
-        icon(icons::CLOCK, 16.0, c.accent),
-        text(doing),
-        text(style::clip(&event.subject(), 32)).font(weight(SANS, font::Weight::Bold)),
-        text(t!("calendar.move_to")),
-        text(when).font(weight(SANS, font::Weight::Bold)),
-    ]
-    .spacing(5)
-    .align_y(Alignment::Center);
-    if attendees > 0 && !app.alt_held {
-        parts = parts.push(text(t!("calendar.attendees_update", count = attendees)).color(c.muted));
-    }
-    let toast = container(
-        row![
-            parts,
-            key("Esc", t!("calendar.key_cancel")),
-            key("Alt", t!("calendar.key_copy")),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    )
-    .padding(Padding {
-        top: 10.0,
-        right: 12.0,
-        bottom: 10.0,
-        left: 14.0,
-    })
-    .style(style::floating(c, c.panel2, 12.0));
-    container(toast)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::End)
-        .padding(20)
-        .into()
-}
-
-/// The face of a block: its times and title, and its place when there is room.
-fn event_face<'a>(
-    event: &'a Event,
-    start: NaiveDateTime,
-    end: NaiveDateTime,
-    height: f32,
-    foreground: Color,
-) -> Element<'a, Message> {
-    let soft = Color {
-        a: 0.85,
-        ..foreground
-    };
-    let title = |subject: String| {
-        text(subject)
-            .size(12.5)
-            .font(weight(SANS, font::Weight::Semibold))
-            .color(foreground)
-    };
-    if height < 40.0 {
-        row![
-            text(start.format("%H:%M").to_string())
-                .size(10.5)
-                .font(MONO)
-                .color(soft),
-            title(style::clip(&event.subject(), 34)).wrapping(text::Wrapping::None),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .into()
-    } else {
-        column![
-            text(format!("{}–{}", start.format("%H:%M"), end.format("%H:%M")))
-                .size(10.5)
-                .font(MONO)
-                .color(soft),
-            title(event.subject().into_owned()),
-        ]
-        // Below 90 px the title takes the room; a half-cut location line reads as a glitch.
-        .push((height >= 90.0).then(|| {
-            text(style::clip(event.location(), 34))
-                .size(11.5)
-                .color(soft)
-                .wrapping(text::Wrapping::None)
-        }))
-        .into()
-    }
 }
 
 /// Which part of an event is being dragged.
@@ -932,806 +372,6 @@ fn shifted(
     }
 }
 
-/// One day of the grid: hour lines behind, each timed event pinned at its time.
-fn day_column<'a>(app: &'a App, date: NaiveDate, c: Colors) -> Element<'a, Message> {
-    let minutes = |at: Option<chrono::DateTime<Local>>, fallback: u32| {
-        at.map_or(fallback, |at| {
-            if at.date_naive() == date {
-                at.hour() * 60 + at.minute()
-            } else {
-                fallback
-            }
-        })
-    };
-    // shortcut: an event over midnight shows on its first day only, cut at 24:00.
-    let events: Vec<&Event> = visible(app)
-        .filter(|event| !event.is_all_day && event.day() == Some(date))
-        .collect();
-    let spans: Vec<(u32, u32)> = events
-        .iter()
-        .map(|event| {
-            let start = minutes(event.starts_at(), 0);
-            (start, minutes(event.ends_at(), 24 * 60).max(start + 15))
-        })
-        .collect();
-
-    let mut layers: Vec<Element<'_, Message>> = vec![
-        mouse_area(space().width(Length::Fill).height(HOUR * 24.0))
-            .on_move(move |point| Message::GridHover(date, point.y))
-            .on_press(Message::GridPress)
-            .on_release(Message::GridRelease)
-            .into(),
-        column((0..24).map(|_| {
-            column![
-                rule::horizontal(1).style(style::line(c)),
-                space().height(HOUR - 1.0)
-            ]
-            .into()
-        }))
-        .into(),
-    ];
-    for ((event, &(start, end)), (lane, lanes)) in events.iter().zip(&spans).zip(lanes(&spans)) {
-        let height = ((end - start) as f32 / 60.0 * HOUR - 3.0).max(20.0);
-        let (background, foreground) = tint(c, event);
-        let local = |at: Option<chrono::DateTime<Local>>| at.map(|at| at.naive_local());
-        let (Some(from), Some(to)) = (local(event.starts_at()), local(event.ends_at())) else {
-            continue;
-        };
-        let content = event_face(event, from, to, height, foreground);
-        let moving = app
-            .moving
-            .as_ref()
-            .is_some_and(|moving| moving.event == event.id);
-        let open = app.event.as_ref() == Some(&event.id);
-        let hovered = app.hovered_event.as_ref() == Some(&event.id) && app.moving.is_none();
-        let draggable = event.is_organizer && !event.is_cancelled;
-        let ring = if open {
-            (c.accent, 2.0)
-        } else if hovered && draggable {
-            (foreground, 1.0)
-        } else {
-            (Color::TRANSPARENT, 0.0)
-        };
-        // The event stays faint at its old place while its ghost moves.
-        let background = if moving {
-            Color {
-                a: 0.35,
-                ..background
-            }
-        } else {
-            background
-        };
-        let face = mouse_area(
-            container(content)
-                .width(Length::Fill)
-                .height(height)
-                .align_y(if height < 40.0 {
-                    Alignment::Center
-                } else {
-                    Alignment::Start
-                })
-                .padding(if height < 40.0 { [0, 8] } else { [5, 8] })
-                .clip(true)
-                .style(style::event_box(background, ring.0, ring.1, false)),
-        )
-        .on_press(Message::MoveStart(event.id.clone(), Part::Body))
-        .interaction(if draggable {
-            mouse::Interaction::Grab
-        } else {
-            mouse::Interaction::Pointer
-        });
-        let handle = |part: Part| -> Element<'_, Message> {
-            let bar = container(space())
-                .width(22)
-                .height(6)
-                .style(style::rounded(foreground, 3.0));
-            mouse_area(container(bar).center_x(Length::Fill).height(8))
-                .on_press(Message::MoveStart(event.id.clone(), part))
-                .interaction(mouse::Interaction::ResizingVertically)
-                .into()
-        };
-        let block: Element<'_, Message> = if hovered && draggable {
-            stack![
-                face,
-                column![
-                    handle(Part::Top),
-                    space().height(Length::Fill),
-                    handle(Part::Bottom)
-                ]
-                .height(height)
-            ]
-            .into()
-        } else {
-            face.into()
-        };
-        // Hover is watched around the bars too: over a bar the block itself loses the pointer.
-        let block: Element<'_, Message> = mouse_area(container(block).width(Length::Fill))
-            .on_enter(Message::HoverEvent(Some(event.id.clone())))
-            .on_exit(Message::HoverEvent(None))
-            .into();
-        let block: Element<'_, Message> = container(block).width(Length::FillPortion(1)).into();
-        let mut slot: Vec<Element<'_, Message>> = Vec::new();
-        if lane > 0 {
-            slot.push(space().width(Length::FillPortion(lane as u16)).into());
-        }
-        slot.push(block);
-        if lanes - lane > 1 {
-            slot.push(
-                space()
-                    .width(Length::FillPortion((lanes - lane - 1) as u16))
-                    .into(),
-            );
-        }
-        layers.push(
-            pin(row(slot)
-                .spacing(2)
-                .padding([0, 4])
-                .align_y(Alignment::Center))
-            .y(start as f32 / 60.0 * HOUR + 1.0)
-            .into(),
-        );
-    }
-
-    let dragged = app.drag.filter(|drag| drag.date == date).map(Drag::minutes);
-    let drafted = app
-        .draft
-        .as_ref()
-        .filter(|draft| draft.quick && !draft.all_day)
-        .and_then(|draft| draft.times().ok())
-        .filter(|(start, _)| start.date() == date)
-        .map(|(start, end)| {
-            let minutes = |at: NaiveDateTime| at.hour() * 60 + at.minute();
-            (minutes(start), minutes(end))
-        });
-    if let Some((start, end)) = dragged.or(drafted) {
-        let title = app.draft.as_ref().map_or("", |draft| draft.title.as_str());
-        layers.push(
-            pin(container(
-                container(
-                    text(title)
-                        .size(12.5)
-                        .font(weight(SANS, font::Weight::Semibold)),
-                )
-                .width(Length::Fill)
-                .height((end - start) as f32 / 60.0 * HOUR - 3.0)
-                .padding([5, 8])
-                .clip(true)
-                .style(style::selection(c)),
-            )
-            .padding([0, 4]))
-            .y(start as f32 / 60.0 * HOUR + 1.0)
-            .width(Length::Fill)
-            .into(),
-        );
-    }
-
-    if let Some((event, start, end)) = moved(app).filter(|(_, start, _)| start.date() == date) {
-        let (background, foreground) = tint(c, event);
-        let minutes = |at: NaiveDateTime| (at.hour() * 60 + at.minute()) as f32;
-        let top = minutes(start) / 60.0 * HOUR;
-        let bottom = if end.date() > date {
-            HOUR * 24.0
-        } else {
-            minutes(end) / 60.0 * HOUR
-        };
-        let height = (bottom - top - 3.0).max(20.0);
-        layers.push(
-            pin(rule::horizontal(2).style(move |_| rule::Style {
-                color: c.accent,
-                radius: 0.0.into(),
-                fill_mode: rule::FillMode::Full,
-                snap: true,
-            }))
-            .y(top)
-            .width(Length::Fill)
-            .into(),
-        );
-        layers.push(
-            pin(container(
-                container(event_face(event, start, end, height, foreground))
-                    .width(Length::Fill)
-                    .height(height)
-                    .padding(if height < 40.0 { [0, 8] } else { [5, 8] })
-                    .clip(true)
-                    .style(style::event_box(background, c.accent, 2.0, true)),
-            )
-            .padding([0, 4]))
-            .y(top + 1.0)
-            .width(Length::Fill)
-            .into(),
-        );
-        let label = format!(
-            "{} {} – {}",
-            outlook::weekday(date),
-            start.format("%H:%M"),
-            end.format("%H:%M")
-        );
-        layers.push(
-            pin(container(text(label).size(11).color(c.on_accent))
-                .center_y(22)
-                .padding([0, 8])
-                .style(style::rounded(c.accent, 6.0)))
-            .x(8)
-            .y((top - 29.0).max(0.0))
-            .into(),
-        );
-    }
-    if app.moving.is_some() {
-        layers.push(
-            mouse_area(space().width(Length::Fill).height(HOUR * 24.0))
-                .on_move(move |point| Message::GridHover(date, point.y))
-                .on_release(Message::GridRelease)
-                .interaction(mouse::Interaction::Grabbing)
-                .into(),
-        );
-    }
-
-    let weekend = date.weekday().number_from_monday() > 5;
-    container(stack(layers).width(Length::Fill).height(HOUR * 24.0))
-        .width(Length::Fill)
-        .style(style::pane(if weekend { c.panel2 } else { c.panel }, c))
-        .into()
-}
-
-/// Six weeks of the month, each day with its first events and a count of the rest.
-fn month_view<'a>(app: &'a App, dates: &[NaiveDate], c: Colors) -> Element<'a, Message> {
-    const SHOWN: usize = 3;
-    let today = Local::now().date_naive();
-    let line = || rule::horizontal(1).style(style::line(c));
-    let vline = || rule::vertical(1).style(style::line(c));
-    let head = row(t!("date.days").split(',').map(|day| {
-        container(text(day.to_owned()).size(11).font(MONO).color(c.muted))
-            .padding([8, 10])
-            .width(Length::Fill)
-            .into()
-    }));
-    let cell = |date: NaiveDate| -> Element<'a, Message> {
-        let mut events: Vec<&Event> = visible(app)
-            .filter(|event| {
-                if event.is_all_day {
-                    event.day().is_some_and(|start| start <= date)
-                        && event.last_day().is_some_and(|end| date <= end)
-                } else {
-                    event.day() == Some(date)
-                }
-            })
-            .collect();
-        events.sort_by_key(|event| (!event.is_all_day, event.starts_at()));
-        let number: Element<'_, Message> = if date == today {
-            container(
-                text(date.day().to_string())
-                    .size(12)
-                    .font(weight(SANS, font::Weight::Bold))
-                    .color(c.on_accent),
-            )
-            .center(22)
-            .style(style::rounded(c.accent, 11.0))
-            .into()
-        } else {
-            let in_month = date.month() == app.day.month();
-            container(text(date.day().to_string()).size(12).color(if in_month {
-                c.text
-            } else {
-                c.muted
-            }))
-            .center(22)
-            .into()
-        };
-        let mut lines: Vec<Element<'_, Message>> = vec![
-            button(number)
-                .padding(0)
-                .style(style::icon_button(c))
-                .on_press(Message::OpenDay(date))
-                .into(),
-        ];
-        for event in events.iter().take(SHOWN) {
-            let (background, foreground) = tint(c, event);
-            let time = event
-                .starts_at()
-                .filter(|_| !event.is_all_day)
-                .map(|at| at.format("%H:%M").to_string())
-                .unwrap_or_default();
-            lines.push(
-                button(
-                    row![
-                        text(time).size(10.5).font(MONO).color(Color {
-                            a: 0.85,
-                            ..foreground
-                        }),
-                        container(
-                            text(event.subject())
-                                .size(11.5)
-                                .font(weight(SANS, font::Weight::Semibold))
-                                .color(foreground)
-                                .wrapping(text::Wrapping::None),
-                        )
-                        .width(Length::Fill)
-                        .clip(true),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .height(20)
-                .padding([1, 6])
-                .style(style::event_button(
-                    c,
-                    background,
-                    app.event.as_ref() == Some(&event.id),
-                ))
-                .on_press(Message::OpenEvent(event.id.clone()))
-                .into(),
-            );
-        }
-        if events.len() > SHOWN {
-            lines.push(
-                button(
-                    text(t!("calendar.more", count = events.len() - SHOWN))
-                        .size(11)
-                        .color(c.muted),
-                )
-                .padding([0, 6])
-                .style(style::icon_button(c))
-                .on_press(Message::OpenDay(date))
-                .into(),
-            );
-        }
-        let weekend = date.weekday().number_from_monday() > 5;
-        container(column(lines).spacing(2))
-            .padding(6)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .clip(true)
-            .style(style::pane(if weekend { c.panel2 } else { c.panel }, c))
-            .into()
-    };
-    let mut weeks: Vec<Element<'_, Message>> = vec![head.into(), line().into()];
-    for week in dates.chunks(7) {
-        let mut cells: Vec<Element<'_, Message>> = Vec::new();
-        for (index, &date) in week.iter().enumerate() {
-            if index > 0 {
-                cells.push(vline().into());
-            }
-            cells.push(cell(date));
-        }
-        weeks.push(row(cells).height(Length::Fill).into());
-        weeks.push(line().into());
-    }
-    column(weeks).height(Length::Fill).into()
-}
-
-fn switch<'a>(on: bool, edit: fn(bool) -> Edit, c: Colors) -> Element<'a, Message> {
-    toggler(on)
-        .on_toggle(move |on| Message::Draft(edit(on)))
-        .size(22)
-        .style(style::switch(c))
-        .into()
-}
-
-fn title_input(draft: &Draft, size: f32) -> text_input::TextInput<'_, Message> {
-    text_input(&t!("event.title_placeholder"), &draft.title)
-        .id(DRAFT_TITLE)
-        .on_input(|title| Message::Draft(Edit::Title(title)))
-        .on_submit(Message::SaveDraft)
-        .size(size)
-        .font(weight(SANS, font::Weight::Bold))
-        .padding(0)
-}
-
-fn attendees(draft: &Draft, c: Colors) -> Element<'_, Message> {
-    container(recipients_view(
-        Field::Attendees,
-        &draft.attendees,
-        !draft.saving,
-        c,
-    ))
-    .padding([2, 8])
-    .width(Length::Fill)
-    .style(style::boxed(c.panel2, c, 8.0))
-    .into()
-}
-
-/// The small card from the drag-to-create design: title, when, Teams, people.
-fn quick_card(draft: &Draft, c: Colors) -> Element<'_, Message> {
-    let teams = container(
-        row![
-            container(icon(icons::VIDEO, 16.0, c.accent))
-                .center(32)
-                .style(style::rounded(c.accent_soft, 8.0)),
-            column![
-                text(t!("event.teams")).font(weight(SANS, font::Weight::Semibold)),
-                text(t!("event.join_link_short")).size(11.5).color(c.muted),
-            ]
-            .width(Length::Fill),
-            switch(draft.teams, Edit::Teams, c),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .padding([8, 10])
-    .style(style::floating(c, c.panel, 9.0));
-    let actions = row![
-        button(text(t!("event.more")).size(12.5).color(c.accent))
-            .padding([6, 4])
-            .style(style::icon_button(c))
-            .on_press(Message::Draft(Edit::Expand)),
-        space::horizontal(),
-        button(text(t!("event.cancel")).color(c.muted))
-            .height(32)
-            .padding([6, 12])
-            .style(style::icon_button(c))
-            .on_press(Message::DiscardDraft),
-        button(text(t!("event.save")).font(weight(SANS, font::Weight::Semibold)))
-            .height(32)
-            .padding([6, 14])
-            .style(style::accent_button(c))
-            .on_press_maybe((!draft.saving).then_some(Message::SaveDraft)),
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center);
-    opaque(
-        container(
-            column![
-                title_input(draft, 16.0).style(style::bare_input(c)),
-                row![
-                    icon(icons::CLOCK, 15.0, c.muted),
-                    text(draft.when()).size(12.5).color(c.muted),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                teams,
-                attendees(draft, c),
-                actions,
-            ]
-            .spacing(12),
-        )
-        .width(320)
-        .padding(14)
-        .style(style::floating(c, c.panel2, 12.0)),
-    )
-}
-
-/// The full new-event form from the design, over a dimmed calendar.
-pub fn dialog<'a>(app: &'a App, draft: &'a Draft, c: Colors) -> Element<'a, Message> {
-    let section = |label: String, content: Element<'a, Message>| -> Element<'a, Message> {
-        column![text(label).size(11).color(c.muted), content]
-            .spacing(6)
-            .into()
-    };
-    let field = |content: Element<'a, Message>| {
-        container(content)
-            .height(38)
-            .width(Length::Fill)
-            .padding([0, 10])
-            .center_y(38)
-            .style(style::boxed(c.panel2, c, 8.0))
-    };
-    let bare = |placeholder: &str, value: &str, edit: Option<fn(String) -> Edit>| {
-        text_input(placeholder, value)
-            .on_input_maybe(edit.map(|edit| move |typed| Message::Draft(edit(typed))))
-            .on_submit(Message::SaveDraft)
-            .style(style::bare_input(c))
-            .padding(0)
-            .size(13)
-    };
-    let timed = (!draft.all_day).then_some(());
-
-    let calendar = app.calendars.get(draft.calendar);
-    let swatch = style::SWATCHES[draft.calendar % style::SWATCHES.len()];
-    let calendar_button = button(
-        row![
-            container(space())
-                .width(10)
-                .height(10)
-                .style(style::rounded(swatch, 3.0)),
-            text(calendar.map_or("", |calendar| calendar.name.as_str())).size(12.5),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-    )
-    .height(28)
-    .padding([5, 10])
-    .style(style::outline_button(c))
-    .on_press_maybe(
-        (app.calendars.len() > 1 && draft.editing.is_none())
-            .then(|| Message::Draft(Edit::Calendar((draft.calendar + 1) % app.calendars.len()))),
-    );
-    let header = row![
-        text(if draft.editing.is_some() {
-            t!("event.edit_title")
-        } else {
-            t!("event.new_title")
-        })
-        .size(15)
-        .font(weight(SANS, font::Weight::Bold)),
-        calendar_button,
-        space::horizontal(),
-        icon_button(
-            icons::CLOSE,
-            t!("event.close"),
-            Some(Message::DiscardDraft),
-            c
-        ),
-    ]
-    .spacing(12)
-    .align_y(Alignment::Center);
-
-    let repeat = match REPEATS[draft.repeat] {
-        None => t!("event.repeat_none"),
-        Some("Daily") => t!("event.repeat_daily"),
-        Some("Weekly") => t!("event.repeat_weekly"),
-        Some(_) => t!("event.repeat_monthly"),
-    };
-    let when = column![
-        row![
-            field(
-                row![
-                    icon(icons::CALENDAR, 15.0, c.muted),
-                    bare(&t!("event.date_hint"), &draft.date, Some(Edit::Date)),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .into()
-            ),
-            field(
-                row![
-                    icon(icons::CLOCK, 15.0, c.muted),
-                    bare(
-                        "09:00",
-                        &draft.start,
-                        timed.map(|()| Edit::Start as fn(String) -> Edit)
-                    )
-                    .width(46),
-                    text("→").color(c.muted),
-                    bare(
-                        "10:00",
-                        &draft.end,
-                        timed.map(|()| Edit::End as fn(String) -> Edit)
-                    )
-                    .width(46),
-                    space::horizontal(),
-                    text(draft.duration()).size(11).color(c.muted),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .into()
-            ),
-        ]
-        .spacing(8),
-        row![
-            button(
-                row![
-                    icon(icons::REPEAT, 15.0, c.muted),
-                    text(repeat).size(13).width(Length::Fill),
-                    icon(icons::CHEVRON_DOWN, 14.0, c.muted),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .height(Length::Fill),
-            )
-            .width(Length::Fill)
-            .height(38)
-            .padding([0, 10])
-            .style(style::outline_button(c))
-            .on_press_maybe((!draft.recurring).then_some(Message::Draft(Edit::NextRepeat))),
-            row![
-                switch(draft.all_day, Edit::AllDay, c),
-                text(t!("event.all_day")),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .height(38)
-            .width(Length::Fill)
-            .padding([0, 4]),
-        ]
-        .spacing(8),
-    ]
-    .spacing(8);
-
-    let kind = |teams: bool, paths: &'static str, label, hint| {
-        let chosen = draft.teams == teams;
-        button(
-            row![
-                icon(paths, 18.0, if chosen { c.accent } else { c.muted }),
-                column![
-                    text(label).font(weight(SANS, font::Weight::Semibold)),
-                    text(hint).size(11.5).color(c.muted),
-                ],
-            ]
-            .spacing(10),
-        )
-        .width(Length::Fill)
-        .padding([10, 12])
-        .style(style::choice_card(c, chosen))
-        .on_press(Message::Draft(Edit::Teams(teams)))
-    };
-    let kinds = row![
-        kind(
-            false,
-            icons::PIN,
-            t!("event.in_person"),
-            t!("event.in_person_hint")
-        ),
-        kind(
-            true,
-            icons::VIDEO,
-            t!("event.teams"),
-            t!("event.teams_hint")
-        ),
-    ]
-    .spacing(8);
-
-    let place: Element<'_, Message> = if draft.teams {
-        container(
-            row![
-                container(icon(icons::VIDEO, 16.0, c.accent))
-                    .center(32)
-                    .style(style::rounded(c.accent_soft, 8.0)),
-                column![
-                    text(t!("event.teams_link")).font(weight(SANS, font::Weight::Semibold)),
-                    text(t!("event.teams_link_hint")).size(11.5).color(c.muted),
-                ],
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([12, 14])
-        .style(style::floating(c, c.panel2, 10.0))
-        .into()
-    } else {
-        section(
-            t!("event.location").into(),
-            field(
-                row![
-                    icon(icons::PIN, 15.0, c.muted),
-                    bare(
-                        &t!("event.in_person_hint"),
-                        &draft.location,
-                        Some(Edit::Location)
-                    ),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .into(),
-            )
-            .into(),
-        )
-    };
-
-    let left = column![
-        title_input(draft, 22.0)
-            .style(style::bare_input(c))
-            .padding([8, 0]),
-        when,
-        section(t!("event.meeting_type").into(), kinds.into()),
-        place,
-    ]
-    .spacing(18)
-    .width(Length::FillPortion(42));
-
-    let people = draft.attendees.chips.len();
-    let right = column![
-        section(
-            t!("event.attendees", count = people).into(),
-            attendees(draft, c)
-        ),
-        section(
-            t!("event.description").into(),
-            container(
-                text_editor(&draft.description)
-                    .on_action(|action| Message::Draft(Edit::Description(action)))
-                    .height(140)
-                    .padding([10, 12])
-                    .style(style::bare_editor(c)),
-            )
-            .style(style::boxed(c.panel2, c, 8.0))
-            .into(),
-        ),
-    ]
-    .spacing(18)
-    .width(Length::FillPortion(38));
-
-    let reminder = match REMINDERS[draft.reminder] {
-        None => t!("event.reminder_none"),
-        Some(minutes) => t!("event.reminder", minutes = minutes),
-    };
-    let (show_as, swatch) = match SHOW_AS[draft.show_as] {
-        "Busy" => (t!("event.show_busy"), c.events[1].1),
-        "Tentative" => (t!("event.show_tentative"), c.events[1].0),
-        _ => (t!("event.show_free"), c.line),
-    };
-    let send = if draft.editing.is_some()
-        || draft.attendees.chips.is_empty() && draft.attendees.typing.trim().is_empty()
-    {
-        t!("event.save")
-    } else {
-        t!("event.send")
-    };
-    let footer = row![
-        outline_button(
-            icons::BELL,
-            reminder,
-            Some(Message::Draft(Edit::NextReminder)),
-            c
-        ),
-        button(
-            row![
-                container(space())
-                    .width(8)
-                    .height(8)
-                    .style(style::rounded(swatch, 2.0)),
-                text(show_as).size(12.5),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .height(Length::Fill),
-        )
-        .height(30)
-        .padding([0, 10])
-        .style(style::outline_button(c))
-        .on_press(Message::Draft(Edit::NextShowAs)),
-        space::horizontal(),
-        button(text(t!("event.discard")).color(c.muted))
-            .height(36)
-            .padding([8, 14])
-            .style(style::icon_button(c))
-            .on_press(Message::DiscardDraft),
-        container(text("Ctrl ↵").size(11).font(MONO))
-            .padding([3, 6])
-            .style(style::boxed(c.panel2, c, 5.0)),
-        button(
-            row![
-                icon(icons::SENT, 16.0, c.on_accent),
-                text(send).font(weight(SANS, font::Weight::Semibold)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .height(Length::Fill),
-        )
-        .height(36)
-        .padding([0, 16])
-        .style(style::accent_button(c))
-        .on_press_maybe((!draft.saving).then_some(Message::SaveDraft)),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    let line = || rule::horizontal(1).style(style::line(c));
-    let form = container(column![
-        container(header).center_y(56).padding(Padding {
-            top: 0.0,
-            right: 12.0,
-            bottom: 0.0,
-            left: 22.0,
-        }),
-        line(),
-        scrollable(row![left, right].spacing(28).padding([22, 24])).height(Length::Shrink),
-        line(),
-        container(footer).center_y(64).padding(Padding {
-            top: 0.0,
-            right: 16.0,
-            bottom: 0.0,
-            left: 24.0,
-        }),
-    ])
-    .max_width(980)
-    .style(style::floating(c, c.panel, 14.0));
-    opaque(
-        container(form)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .padding(Padding {
-                top: 64.0,
-                right: 24.0,
-                bottom: 24.0,
-                left: 24.0,
-            })
-            .style(style::backdrop),
-    )
-}
-
 /// Side by side for overlapping events: (lane, lanes in its group) per (start, end), in order of start.
 fn lanes(spans: &[(u32, u32)]) -> Vec<(usize, usize)> {
     let mut placed = vec![(0, 1); spans.len()];
@@ -1769,17 +409,1737 @@ fn lanes(spans: &[(u32, u32)]) -> Vec<(usize, usize)> {
     placed
 }
 
-/// The open event, as the design's right-hand panel.
-pub fn details<'a>(app: &'a App, c: Colors) -> Element<'a, Message> {
-    let pane = |content: Element<'a, Message>| -> Element<'a, Message> {
-        container(content)
-            .width(320)
-            .height(Length::Fill)
-            .style(style::pane(c.panel, c))
-            .into()
+/// (background, text) of an event in the calendar it belongs to.
+fn tint(c: Colors, event: &Event) -> (Color, Color) {
+    if event.is_cancelled {
+        (c.panel2, c.muted)
+    } else {
+        c.events[event.calendar % c.events.len()]
+    }
+}
+
+const DRAFT_DATE: &str = "draft-date";
+const DRAFT_START: &str = "draft-start";
+const DRAFT_END: &str = "draft-end";
+const DRAFT_LOCATION: &str = "draft-location";
+const DRAFT_DESCRIPTION: &str = "draft-description";
+const ATTENDEES: &str = "attendees";
+
+/// The text fields of the card and the form; Enter in a one-line field saves the event.
+pub fn bind(root: &mut Root, cx: &mut Context<Root>) {
+    let save = Some(Message::SaveDraft);
+    root.bind(
+        cx,
+        (DRAFT_TITLE, t!("event.title_placeholder").into(), false),
+        |app| app.draft.as_ref().map(|draft| &draft.title),
+        |typed| Message::Draft(Edit::Title(typed)),
+        save.clone(),
+    );
+    root.bind(
+        cx,
+        (DRAFT_DATE, t!("event.date_hint").into(), false),
+        |app| app.draft.as_ref().map(|draft| &draft.date),
+        |typed| Message::Draft(Edit::Date(typed)),
+        save.clone(),
+    );
+    root.bind(
+        cx,
+        (DRAFT_START, "09:00".into(), false),
+        |app| app.draft.as_ref().map(|draft| &draft.start),
+        |typed| Message::Draft(Edit::Start(typed)),
+        save.clone(),
+    );
+    root.bind(
+        cx,
+        (DRAFT_END, "10:00".into(), false),
+        |app| app.draft.as_ref().map(|draft| &draft.end),
+        |typed| Message::Draft(Edit::End(typed)),
+        save.clone(),
+    );
+    root.bind(
+        cx,
+        (DRAFT_LOCATION, t!("event.in_person_hint").into(), false),
+        |app| app.draft.as_ref().map(|draft| &draft.location),
+        |typed| Message::Draft(Edit::Location(typed)),
+        save,
+    );
+    root.bind(
+        cx,
+        (DRAFT_DESCRIPTION, String::new(), true),
+        |app| app.draft.as_ref().map(|draft| &draft.description),
+        |typed| Message::Draft(Edit::Description(typed)),
+        None,
+    );
+    root.bind(
+        cx,
+        (ATTENDEES, t!("compose.address_hint").into(), false),
+        |app| app.draft.as_ref().map(|draft| &draft.attendees.typing),
+        |typed| Message::RecipientInput(Field::Attendees, typed),
+        Some(Message::CommitRecipient(Field::Attendees)),
+    );
+}
+
+/// A filled accent button; faded without a message.
+fn accent_button(
+    id: impl Into<ElementId>,
+    on_press: Option<Message>,
+    c: Colors,
+    cx: &mut Context<Root>,
+) -> Stateful<Div> {
+    let button = div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .rounded(px(8.))
+        .bg(c.accent)
+        .text_color(c.on_accent)
+        .font_weight(FontWeight::SEMIBOLD);
+    match on_press {
+        Some(message) => button
+            .cursor_pointer()
+            .hover(|button| button.opacity(0.88))
+            .on_click(on(cx, message)),
+        None => button.opacity(0.6),
+    }
+}
+
+/// A button that is only its muted content until hovered.
+fn plain_button(
+    id: impl Into<ElementId>,
+    message: Message,
+    c: Colors,
+    cx: &mut Context<Root>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .items_center()
+        .rounded(px(8.))
+        .text_color(c.muted)
+        .cursor_pointer()
+        .hover(|button| button.bg(c.panel2))
+        .on_click(on(cx, message))
+}
+
+/// An outlined button around content of its own; without a message it does nothing.
+fn outlined(
+    id: impl Into<ElementId>,
+    on_press: Option<Message>,
+    c: Colors,
+    cx: &mut Context<Root>,
+) -> Stateful<Div> {
+    let button = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(10.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(c.line)
+        .bg(c.panel);
+    match on_press {
+        Some(message) => button
+            .cursor_pointer()
+            .hover(|button| button.bg(c.panel2))
+            .on_click(on(cx, message)),
+        None => button.text_color(c.muted),
+    }
+}
+
+/// The new-event card and dialog: a raised panel with a shadow.
+fn floating(c: Colors, background: Color, radius: f32) -> Div {
+    div()
+        .rounded(px(radius))
+        .border_1()
+        .border_color(c.line)
+        .bg(background)
+        .shadow_lg()
+}
+
+/// A key's name in a small box, like "Esc".
+fn key_hint(name: &'static str, c: Colors) -> Div {
+    div()
+        .flex_none()
+        .px(px(6.))
+        .py(px(3.))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(c.line)
+        .bg(c.panel2)
+        .text_size(px(11.))
+        .font_family(MONO)
+        .text_color(c.muted)
+        .child(name)
+}
+
+/// A line between columns that takes the height of its row.
+fn rule(c: Colors) -> Div {
+    div().w(px(1.)).flex_none().bg(c.line)
+}
+
+fn sidebar(app: &App, c: Colors, cx: &mut Context<Root>) -> Div {
+    let new_event = accent_button("new-event", Some(Message::NewEvent), c, cx)
+        .h(px(38.))
+        .px(px(12.))
+        .child(icon(icons::PLUS, 16.0, c.on_accent))
+        .child(t!("calendar.new_event").to_string());
+
+    let month = app.month;
+    let month_head = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .mt(px(16.))
+        .pt(px(2.))
+        .pb(px(8.))
+        .pl(px(4.))
+        .child(
+            div()
+                .flex_1()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!("{} {}", outlook::long_month(month), month.year())),
+        )
+        .child(icon_button(
+            "previous-month",
+            icons::CHEVRON_LEFT,
+            t!("calendar.previous_month"),
+            month
+                .checked_sub_months(Months::new(1))
+                .map(Message::ShowMonth),
+            c,
+            cx,
+        ))
+        .child(icon_button(
+            "next-month",
+            icons::CHEVRON_RIGHT,
+            t!("calendar.next_month"),
+            month
+                .checked_add_months(Months::new(1))
+                .map(Message::ShowMonth),
+            c,
+            cx,
+        ));
+
+    let calendars: Vec<_> = app
+        .calendars
+        .iter()
+        .enumerate()
+        .map(|(index, calendar)| {
+            let check = div().size(px(14.)).flex_none().rounded(px(4.));
+            let check = if app.hidden_calendars.contains(&index) {
+                check.border_1().border_color(c.line)
+            } else {
+                check
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(style::SWATCHES[index % style::SWATCHES.len()])
+                    .child(icon(icons::CHECK, 10.0, style::hex(0xFFFFFF)))
+            };
+            div()
+                .id(("calendar", index))
+                .h(px(30.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(10.))
+                .rounded(px(7.))
+                .cursor_pointer()
+                .hover(|row| row.bg(c.sel))
+                .on_click(on(cx, Message::ToggleCalendar(index)))
+                .child(check)
+                .child(div().min_w_0().truncate().child(calendar.name.clone()))
+        })
+        .collect();
+
+    div()
+        .w(px(260.))
+        .h_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .px(px(12.))
+        .py(px(14.))
+        .bg(c.panel2)
+        .child(new_event)
+        .child(month_head)
+        .child(mini_month(app, c, cx))
+        .child(
+            div()
+                .flex_none()
+                .pt(px(22.))
+                .px(px(10.))
+                .pb(px(6.))
+                .text_size(px(11.))
+                .font_family(MONO)
+                .text_color(c.muted)
+                .child(t!("calendar.my_calendars").to_string()),
+        )
+        .child(
+            div()
+                .id("calendars")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .children(calendars),
+        )
+}
+
+/// The month with week numbers: today filled, the days the grid shows tinted.
+fn mini_month(app: &App, c: Colors, cx: &mut Context<Root>) -> Div {
+    let today = Local::now().date_naive();
+    let first_shown = app.range.first(app.day);
+    let last_shown = first_shown + Days::new(app.range.count() - 1);
+    let label = |value: String| {
+        div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(10.))
+            .font_family(MONO)
+            .text_color(c.muted)
+            .child(value)
     };
+    let days: Vec<_> = t!("date.days")
+        .split(',')
+        .map(|day| label(day.to_owned()))
+        .collect();
+    let head = div()
+        .flex()
+        .gap(px(2.))
+        .child(label(t!("calendar.week_short").into()))
+        .children(days);
+    let mut weeks = div().flex_none().flex().flex_col().gap(px(2.)).child(head);
+
+    let mut monday = outlook::monday_of(app.month);
+    while monday.month() == app.month.month() || monday < app.month {
+        let mut week = div()
+            .flex()
+            .gap(px(2.))
+            .child(label(monday.iso_week().week().to_string()).h(px(26.)));
+        for offset in 0..7 {
+            let day = monday + Days::new(offset);
+            let (fill, color, bold) = if day == today {
+                (Some(c.accent), c.on_accent, true)
+            } else if app.range != Range::Month && (first_shown..=last_shown).contains(&day) {
+                (Some(c.accent_soft), c.text, false)
+            } else if day.month() != app.month.month() {
+                (None, c.muted, false)
+            } else {
+                (None, c.text, false)
+            };
+            week = week.child(
+                div()
+                    .id(("mini-day", day.num_days_from_ce() as usize))
+                    .flex_1()
+                    .h(px(26.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .text_color(color)
+                    .when(bold, |cell| cell.font_weight(FontWeight::BOLD))
+                    .map(|cell| match fill {
+                        Some(fill) => cell.bg(fill),
+                        None => cell.hover(|cell| cell.bg(c.sel)),
+                    })
+                    .cursor_pointer()
+                    .on_click(on(cx, Message::GoTo(day)))
+                    .child(day.day().to_string()),
+            );
+        }
+        weeks = weeks.child(week);
+        monday = monday + Days::new(7);
+    }
+    weeks
+}
+
+/// How far below midnight the pointer is: the day columns start where the scrolled content does.
+fn grid_y(root: &Root, position: Point<Pixels>) -> f32 {
+    let scroll = &root.grid_scroll;
+    f32::from(position.y - scroll.bounds().top() - scroll.offset().y)
+}
+
+fn grid(root: &Root, c: Colors, cx: &mut Context<Root>) -> Div {
+    let app = &root.app;
+    let today = Local::now().date_naive();
+    let first = app.range.first(app.day);
+    let dates: Vec<NaiveDate> = (0..app.range.count())
+        .map(|i| first + Days::new(i))
+        .collect();
+    let last = dates[dates.len() - 1];
+    let (previous, next) = match app.range {
+        Range::Day => (t!("calendar.previous_day"), t!("calendar.next_day")),
+        Range::Month => (t!("calendar.previous_month"), t!("calendar.next_month")),
+        _ => (t!("calendar.previous"), t!("calendar.next")),
+    };
+    let (title, week) = match app.range {
+        Range::Month => (
+            format!("{} {}", outlook::long_month(app.day), app.day.year()),
+            String::new(),
+        ),
+        _ => (
+            outlook::range_title(first, last),
+            t!("calendar.week_number", number = first.iso_week().week()).into(),
+        ),
+    };
+
+    let tabs = [
+        (Range::Day, t!("calendar.day")),
+        (Range::WorkWeek, t!("calendar.work_week")),
+        (Range::Week, t!("calendar.week")),
+        (Range::Month, t!("calendar.month")),
+    ]
+    .map(|(range, label)| {
+        let chosen = app.range == range;
+        div()
+            .id(("range", range as usize))
+            .h(px(26.))
+            .flex()
+            .items_center()
+            .px(px(10.))
+            .rounded(px(6.))
+            .text_size(px(12.5))
+            .text_color(if chosen { c.text } else { c.muted })
+            .when(chosen, |tab| {
+                tab.bg(c.panel).font_weight(FontWeight::SEMIBOLD)
+            })
+            .cursor_pointer()
+            .on_click(on(cx, Message::ShowRange(range)))
+            .child(label.to_string())
+    });
+    let toolbar = div()
+        .h(px(52.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(16.))
+        .child(outline_button(
+            "today",
+            icons::CALENDAR,
+            t!("calendar.today"),
+            Some(Message::GoTo(today)),
+            c,
+            cx,
+        ))
+        .child(
+            div()
+                .flex()
+                .child(icon_button(
+                    "previous",
+                    icons::CHEVRON_LEFT,
+                    previous,
+                    Some(Message::GoTo(app.range.shift(app.day, false))),
+                    c,
+                    cx,
+                ))
+                .child(icon_button(
+                    "next",
+                    icons::CHEVRON_RIGHT,
+                    next,
+                    Some(Message::GoTo(app.range.shift(app.day, true))),
+                    c,
+                    cx,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::BOLD)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_family(MONO)
+                        .text_color(c.muted)
+                        .child(week),
+                ),
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .gap(px(2.))
+                .p(px(2.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c.line)
+                .bg(c.panel2)
+                .children(tabs),
+        );
+
+    let pane = div()
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .bg(c.panel)
+        .child(toolbar)
+        .child(hline(c));
+    if app.range == Range::Month {
+        return pane.child(month_view(app, &dates, c, cx));
+    }
+
+    // Every day column starts with a line, like the design's border-left.
+    let mut day_head = div()
+        .flex_none()
+        .flex()
+        .child(div().w(px(GUTTER)).flex_none());
+    for &date in &dates {
+        day_head = day_head.child(rule(c)).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .px(px(10.))
+                .py(px(8.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_family(MONO)
+                        .text_color(c.muted)
+                        .child(outlook::weekday(date)),
+                )
+                .child(
+                    div()
+                        .text_size(px(20.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if date == today { c.accent } else { c.text })
+                        .child(date.day().to_string()),
+                ),
+        );
+    }
+
+    let all_day: Vec<&Event> = visible(app).filter(|event| event.is_all_day).collect();
+    let mut all_day_row = div().flex_none().flex().child(
+        div()
+            .w(px(GUTTER))
+            .flex_none()
+            .flex()
+            .justify_end()
+            .pt(px(8.))
+            .pr(px(8.))
+            .pb(px(8.))
+            .text_size(px(10.))
+            .font_family(MONO)
+            .text_color(c.muted)
+            .child(t!("calendar.all_day").to_string()),
+    );
+    for &date in &dates {
+        let chips = all_day.iter().filter(|event| {
+            event.day().is_some_and(|start| start <= date)
+                && event.last_day().is_some_and(|end| date <= end)
+        });
+        let chips: Vec<_> = chips
+            .map(|event| {
+                let (background, foreground) = tint(c, event);
+                let open = app.event.as_ref() == Some(&event.id);
+                div()
+                    .id(event_id(event, date))
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .px(px(6.))
+                    .rounded(px(6.))
+                    .border_2()
+                    .border_color(ring(c, open))
+                    .bg(background)
+                    .cursor_pointer()
+                    .on_click(on(cx, Message::OpenEvent(event.id.clone())))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(foreground)
+                            .child(event.subject().into_owned()),
+                    )
+            })
+            .collect();
+        all_day_row = all_day_row.child(rule(c)).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .p(px(4.))
+                .children(chips),
+        );
+    }
+
+    let total = HOUR * 24.0;
+    let mut gutter = div()
+        .relative()
+        .w(px(GUTTER))
+        .h(px(total))
+        .flex_none()
+        .children((1..24).map(|hour| {
+            div()
+                .absolute()
+                .top(px(hour as f32 * HOUR - 7.0))
+                .left_0()
+                .w(px(GUTTER - 8.0))
+                .flex()
+                .justify_end()
+                .text_size(px(10.5))
+                .font_family(MONO)
+                .text_color(c.muted)
+                .child(format!("{hour:02}:00"))
+        }));
+    if let Some((_, start, _)) = moved(app) {
+        gutter = gutter.child(
+            div()
+                .absolute()
+                .left(px(4.))
+                .top(px((start.hour() as f32 + start.minute() as f32 / 60.0)
+                    * HOUR
+                    - 9.0))
+                .w(px(46.))
+                .h(px(18.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .bg(c.accent)
+                .text_size(px(10.5))
+                .text_color(c.on_accent)
+                .child(start.format("%H:%M").to_string()),
+        );
+    }
+    let mut days = div().relative().w_full().h(px(total)).flex().child(gutter);
+    for &date in &dates {
+        days = days.child(rule(c)).child(day_column(root, date, c, cx));
+    }
+    // The card floats beside its day, or before it where the grid ends.
+    if let Some(draft) = app.draft.as_ref().filter(|draft| draft.quick)
+        && let Ok((start, _)) = draft.times()
+        && let Some(index) = dates.iter().position(|&date| date == start.date())
+    {
+        // shortcut: the width is the last frame's, so the card lags one frame behind a
+        // resize; measure in a `canvas` if that ever shows.
+        let width = f32::from(root.grid_scroll.bounds().size.width);
+        let count = dates.len() as f32;
+        let column_width = (width - GUTTER - count) / count;
+        let left = GUTTER + index as f32 * (column_width + 1.0) + 1.0;
+        let x = if left + column_width + 330.0 <= width {
+            left + column_width + 10.0
+        } else {
+            (left - 330.0).max(0.0)
+        };
+        let y = (start.hour() as f32 + start.minute() as f32 / 60.0) * HOUR;
+        days = days.child(
+            quick_card(root, draft, c, cx)
+                .absolute()
+                .left(px(x))
+                .top(px(y.min(total - 330.0))),
+        );
+    }
+    let body = div()
+        .id(GRID)
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(&root.grid_scroll)
+        // Let go outside the grid: the drag ends where it was last seen, instead of sticking.
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|root, _, _, cx| {
+                if root.app.drag.is_some() || root.app.moving.is_some() {
+                    root.send(Message::GridRelease, cx)
+                }
+            }),
+        )
+        .child(days);
+
+    let toast = moved(app).map(|(event, start, _)| move_toast(app, event, start, c));
+    pane.child(day_head)
+        .child(hline(c))
+        .child(all_day_row)
+        .child(hline(c))
+        .child(body)
+        .children(toast)
+}
+
+/// An event's element id on `date`: a long event is drawn once per day.
+fn event_id(event: &Event, date: NaiveDate) -> ElementId {
+    (
+        SharedString::from(event.id.clone()),
+        date.num_days_from_ce() as usize,
+    )
+        .into()
+}
+
+/// The border of an event: the accent when it is the open one.
+fn ring(c: Colors, open: bool) -> Color {
+    if open {
+        c.accent
+    } else {
+        Color { a: 0.0, ..c.accent }
+    }
+}
+
+/// "Moving Approval workflow test to do 13:00 · 2 attendees get an update", with Esc and Alt.
+fn move_toast(app: &App, event: &Event, start: NaiveDateTime, c: Colors) -> Div {
+    let key = |name: &'static str, label: String| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(key_hint(name, c))
+            .child(div().text_size(px(12.)).text_color(c.muted).child(label))
+    };
+    let attendees = app
+        .event_detail
+        .as_ref()
+        .filter(|(id, _)| *id == event.id)
+        .map_or(0, |(_, detail)| detail.attendees.len().saturating_sub(1));
+    let doing = match (app.alt_held, app.moving.as_ref().map(|moving| moving.part)) {
+        (true, _) => t!("calendar.copying"),
+        (_, Some(Part::Body)) => t!("calendar.moving"),
+        _ => t!("calendar.resizing"),
+    };
+    let when = format!(
+        "{} {}",
+        outlook::weekday(start.date()),
+        start.format("%H:%M")
+    );
+    let bold = |value: String| div().font_weight(FontWeight::BOLD).child(value);
+    let parts = div()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .child(icon(icons::CLOCK, 16.0, c.accent))
+        .child(doing.to_string())
+        .child(bold(style::clip(&event.subject(), 32)))
+        .child(t!("calendar.move_to").to_string())
+        .child(bold(when))
+        .when(attendees > 0 && !app.alt_held, |parts| {
+            parts.child(
+                div()
+                    .text_color(c.muted)
+                    .child(t!("calendar.attendees_update", count = attendees).to_string()),
+            )
+        });
+    let toast = floating(c, c.panel2, 12.0)
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .whitespace_nowrap()
+        .pt(px(10.))
+        .pr(px(12.))
+        .pb(px(10.))
+        .pl(px(14.))
+        .child(parts)
+        .child(key("Esc", t!("calendar.key_cancel").into()))
+        .child(key("Alt", t!("calendar.key_copy").into()));
+    div()
+        .absolute()
+        .bottom(px(20.))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(toast)
+}
+
+/// The face of a block: its times and title, and its place when there is room.
+fn event_face(
+    event: &Event,
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+    height: f32,
+    foreground: Color,
+) -> Div {
+    let soft = Color {
+        a: 0.85,
+        ..foreground
+    };
+    let title = |subject: String| {
+        div()
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(foreground)
+            .child(subject)
+    };
+    let time = |value: String| {
+        div()
+            .flex_none()
+            .text_size(px(10.5))
+            .font_family(MONO)
+            .text_color(soft)
+            .child(value)
+    };
+    if height < 40.0 {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(time(start.format("%H:%M").to_string()))
+            .child(title(style::clip(&event.subject(), 34)).whitespace_nowrap())
+    } else {
+        div()
+            .flex()
+            .flex_col()
+            .child(time(format!(
+                "{}–{}",
+                start.format("%H:%M"),
+                end.format("%H:%M")
+            )))
+            .child(title(event.subject().into_owned()))
+            // Below 90 px the title takes the room; a half-cut location line reads as a glitch.
+            .when(height >= 90.0, |face| {
+                face.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(soft)
+                        .whitespace_nowrap()
+                        .child(style::clip(event.location(), 34)),
+                )
+            })
+    }
+}
+
+/// A press on an event's `part` starts dragging it, from where the pointer is.
+fn grab(
+    event: &Event,
+    part: Part,
+    date: NaiveDate,
+    cx: &mut Context<Root>,
+) -> impl Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static {
+    let id = event.id.clone();
+    cx.listener(move |root, press: &MouseDownEvent, _, cx| {
+        // Not for the column below, which would drag out a new slot, nor for the whole
+        // event when this is one of its bars.
+        cx.stop_propagation();
+        root.send(Message::MoveStart(id.clone(), part), cx);
+        root.send(Message::GridHover(date, grid_y(root, press.position)), cx);
+    })
+}
+
+/// One day of the grid: hour lines behind, each timed event pinned at its time.
+fn day_column(root: &Root, date: NaiveDate, c: Colors, cx: &mut Context<Root>) -> Div {
+    let app = &root.app;
+    let minutes = |at: Option<chrono::DateTime<Local>>, fallback: u32| {
+        at.map_or(fallback, |at| {
+            if at.date_naive() == date {
+                at.hour() * 60 + at.minute()
+            } else {
+                fallback
+            }
+        })
+    };
+    // shortcut: an event over midnight shows on its first day only, cut at 24:00.
+    let events: Vec<&Event> = visible(app)
+        .filter(|event| !event.is_all_day && event.day() == Some(date))
+        .collect();
+    let spans: Vec<(u32, u32)> = events
+        .iter()
+        .map(|event| {
+            let start = minutes(event.starts_at(), 0);
+            (start, minutes(event.ends_at(), 24 * 60).max(start + 15))
+        })
+        .collect();
+
+    let weekend = date.weekday().number_from_monday() > 5;
+    let mut column = div()
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .h(px(HOUR * 24.0))
+        .bg(if weekend { c.panel2 } else { c.panel })
+        .when(app.moving.is_some(), |column| {
+            column.cursor(CursorStyle::ClosedHand)
+        })
+        // Only a drag needs to follow the pointer; a press says itself where it is.
+        .on_mouse_move(cx.listener(move |root, moved: &MouseMoveEvent, _, cx| {
+            if root.app.drag.is_some() || root.app.moving.is_some() {
+                root.send(Message::GridHover(date, grid_y(root, moved.position)), cx)
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |root, press: &MouseDownEvent, _, cx| {
+                root.send(Message::GridHover(date, grid_y(root, press.position)), cx);
+                root.send(Message::GridPress, cx)
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|root, _, _, cx| root.send(Message::GridRelease, cx)),
+        )
+        .children((0..24).map(|hour| {
+            div()
+                .absolute()
+                .top(px(hour as f32 * HOUR))
+                .left_0()
+                .right_0()
+                .h(px(1.))
+                .bg(c.line)
+        }));
+
+    for ((event, &(start, end)), (lane, lanes)) in events.iter().zip(&spans).zip(lanes(&spans)) {
+        let height = ((end - start) as f32 / 60.0 * HOUR - 3.0).max(20.0);
+        let (background, foreground) = tint(c, event);
+        let local = |at: Option<chrono::DateTime<Local>>| at.map(|at| at.naive_local());
+        let (Some(from), Some(to)) = (local(event.starts_at()), local(event.ends_at())) else {
+            continue;
+        };
+        let moving = app
+            .moving
+            .as_ref()
+            .is_some_and(|moving| moving.event == event.id);
+        let open = app.event.as_ref() == Some(&event.id);
+        let hovered = app.hovered_event.as_ref() == Some(&event.id) && app.moving.is_none();
+        let draggable = event.is_organizer && !event.is_cancelled;
+        let (ring, ring_width) = if open {
+            (c.accent, 2.0)
+        } else if hovered && draggable {
+            (foreground, 1.0)
+        } else {
+            (foreground, 0.0)
+        };
+        // The event stays faint at its old place while its ghost moves.
+        let background = if moving {
+            Color {
+                a: 0.35,
+                ..background
+            }
+        } else {
+            background
+        };
+        let handle = |part: Part, cx: &mut Context<Root>| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .h(px(8.))
+                .flex()
+                .justify_center()
+                .cursor_ns_resize()
+                .on_mouse_down(MouseButton::Left, grab(event, part, date, cx))
+                .child(div().w(px(22.)).h(px(6.)).rounded(px(3.)).bg(foreground))
+        };
+        let id = event.id.clone();
+        let block = div()
+            .id(event_id(event, date))
+            .relative()
+            .w_full()
+            .h(px(height))
+            .overflow_hidden()
+            .rounded(px(6.))
+            .bg(background)
+            // The border takes room in the box, so the padding gives it back.
+            .border_color(ring)
+            .map(|block| match ring_width {
+                2.0 => block.border_2(),
+                1.0 => block.border_1(),
+                _ => block,
+            })
+            .px(px(8.0 - ring_width))
+            .map(|block| match height < 40.0 {
+                true => block.flex().items_center(),
+                false => block.py(px(5.0 - ring_width)),
+            })
+            .cursor(match (app.moving.is_some(), draggable) {
+                (true, _) => CursorStyle::ClosedHand,
+                (_, true) => CursorStyle::OpenHand,
+                _ => CursorStyle::PointingHand,
+            })
+            .on_hover(cx.listener(move |root, hovered: &bool, _, cx| {
+                if *hovered {
+                    root.send(Message::HoverEvent(Some(id.clone())), cx)
+                } else if root.app.hovered_event.as_ref() == Some(&id) {
+                    // The next event may have been entered first: only leave this one.
+                    root.send(Message::HoverEvent(None), cx)
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, grab(event, Part::Body, date, cx))
+            .child(event_face(event, from, to, height, foreground))
+            .when(hovered && draggable, |block| {
+                block
+                    .child(handle(Part::Top, cx).top_0())
+                    .child(handle(Part::Bottom, cx).bottom_0())
+            });
+        // Overlapping events share the width: 4 px beside the day's edges, 2 px between them.
+        column = column.child(
+            div()
+                .absolute()
+                .top(px(start as f32 / 60.0 * HOUR + 1.0))
+                .left(relative(lane as f32 / lanes as f32))
+                .w(relative(1.0 / lanes as f32))
+                .pl(px(if lane == 0 { 4. } else { 1. }))
+                .pr(px(if lane + 1 == lanes { 4. } else { 1. }))
+                .child(block),
+        );
+    }
+
+    let dragged = app.drag.filter(|drag| drag.date == date).map(Drag::minutes);
+    let drafted = app
+        .draft
+        .as_ref()
+        .filter(|draft| draft.quick && !draft.all_day)
+        .and_then(|draft| draft.times().ok())
+        .filter(|(start, _)| start.date() == date)
+        .map(|(start, end)| {
+            let minutes = |at: NaiveDateTime| at.hour() * 60 + at.minute();
+            (minutes(start), minutes(end))
+        });
+    if let Some((start, end)) = dragged.or(drafted) {
+        let title = app.draft.as_ref().map_or("", |draft| draft.title.as_str());
+        column = column.child(
+            div()
+                .absolute()
+                .top(px(start as f32 / 60.0 * HOUR + 1.0))
+                .left_0()
+                .right_0()
+                .px(px(4.))
+                .child(
+                    div()
+                        .h(px((end - start) as f32 / 60.0 * HOUR - 3.0))
+                        .px(px(6.))
+                        .py(px(3.))
+                        .overflow_hidden()
+                        .rounded(px(6.))
+                        .border_2()
+                        .border_color(c.accent)
+                        .bg(Color {
+                            a: 0.14,
+                            ..c.accent
+                        })
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.to_owned()),
+                ),
+        );
+    }
+
+    if let Some((event, start, end)) = moved(app).filter(|(_, start, _)| start.date() == date) {
+        let (background, foreground) = tint(c, event);
+        let minutes = |at: NaiveDateTime| (at.hour() * 60 + at.minute()) as f32;
+        let top = minutes(start) / 60.0 * HOUR;
+        let bottom = if end.date() > date {
+            HOUR * 24.0
+        } else {
+            minutes(end) / 60.0 * HOUR
+        };
+        let height = (bottom - top - 3.0).max(20.0);
+        let label = format!(
+            "{} {} – {}",
+            outlook::weekday(date),
+            start.format("%H:%M"),
+            end.format("%H:%M")
+        );
+        column = column
+            .child(
+                div()
+                    .absolute()
+                    .top(px(top))
+                    .left_0()
+                    .right_0()
+                    .h(px(2.))
+                    .bg(c.accent),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(top + 1.0))
+                    .left_0()
+                    .right_0()
+                    .px(px(4.))
+                    .child(
+                        div()
+                            .h(px(height))
+                            .px(px(6.))
+                            .map(|ghost| match height < 40.0 {
+                                true => ghost.flex().items_center(),
+                                false => ghost.py(px(3.)),
+                            })
+                            .overflow_hidden()
+                            .rounded(px(6.))
+                            .border_2()
+                            .border_color(c.accent)
+                            .bg(background)
+                            .shadow_lg()
+                            .child(event_face(event, start, end, height, foreground)),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(8.))
+                    .top(px((top - 29.0).max(0.0)))
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .bg(c.accent)
+                    .text_size(px(11.))
+                    .text_color(c.on_accent)
+                    .whitespace_nowrap()
+                    .child(label),
+            );
+    }
+    column
+}
+
+/// Six weeks of the month, each day with its first events and a count of the rest.
+fn month_view(app: &App, dates: &[NaiveDate], c: Colors, cx: &mut Context<Root>) -> Div {
+    const SHOWN: usize = 3;
+    let today = Local::now().date_naive();
+    let head: Vec<_> = t!("date.days")
+        .split(',')
+        .map(|day| {
+            div()
+                .flex_1()
+                .px(px(10.))
+                .py(px(8.))
+                .text_size(px(11.))
+                .font_family(MONO)
+                .text_color(c.muted)
+                .child(day.to_owned())
+        })
+        .collect();
+    let mut weeks = div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(div().flex_none().flex().children(head))
+        .child(hline(c));
+    for week in dates.chunks(7) {
+        let mut cells = div().flex_1().min_h_0().flex();
+        for (index, &date) in week.iter().enumerate() {
+            let key = date.num_days_from_ce() as usize;
+            let mut events: Vec<&Event> = visible(app)
+                .filter(|event| {
+                    if event.is_all_day {
+                        event.day().is_some_and(|start| start <= date)
+                            && event.last_day().is_some_and(|end| date <= end)
+                    } else {
+                        event.day() == Some(date)
+                    }
+                })
+                .collect();
+            events.sort_by_key(|event| (!event.is_all_day, event.starts_at()));
+            let number = div()
+                .id(("month-day", key))
+                .size(px(22.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(11.))
+                .text_size(px(12.))
+                .cursor_pointer()
+                .on_click(on(cx, Message::OpenDay(date)))
+                .map(|number| {
+                    if date == today {
+                        number
+                            .bg(c.accent)
+                            .text_color(c.on_accent)
+                            .font_weight(FontWeight::BOLD)
+                    } else if date.month() == app.day.month() {
+                        number.hover(|number| number.bg(c.panel2))
+                    } else {
+                        number
+                            .text_color(c.muted)
+                            .hover(|number| number.bg(c.panel2))
+                    }
+                })
+                .child(date.day().to_string());
+            let weekend = date.weekday().number_from_monday() > 5;
+            let mut cell = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(2.))
+                .p(px(6.))
+                .overflow_hidden()
+                .bg(if weekend { c.panel2 } else { c.panel })
+                .child(number);
+            for event in events.iter().take(SHOWN) {
+                let (background, foreground) = tint(c, event);
+                let time = event
+                    .starts_at()
+                    .filter(|_| !event.is_all_day)
+                    .map(|at| at.format("%H:%M").to_string())
+                    .unwrap_or_default();
+                let open = app.event.as_ref() == Some(&event.id);
+                cell = cell.child(
+                    div()
+                        .id(event_id(event, date))
+                        .w_full()
+                        .h(px(20.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .px(px(4.))
+                        .rounded(px(6.))
+                        .border_2()
+                        .border_color(ring(c, open))
+                        .bg(background)
+                        .cursor_pointer()
+                        .on_click(on(cx, Message::OpenEvent(event.id.clone())))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(10.5))
+                                .font_family(MONO)
+                                .text_color(Color {
+                                    a: 0.85,
+                                    ..foreground
+                                })
+                                .child(time),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(foreground)
+                                .child(event.subject().into_owned()),
+                        ),
+                );
+            }
+            if events.len() > SHOWN {
+                cell = cell.child(
+                    plain_button(("more", key), Message::OpenDay(date), c, cx)
+                        .px(px(6.))
+                        .text_size(px(11.))
+                        .child(t!("calendar.more", count = events.len() - SHOWN).to_string()),
+                );
+            }
+            if index > 0 {
+                cells = cells.child(rule(c));
+            }
+            cells = cells.child(cell);
+        }
+        weeks = weeks.child(cells).child(hline(c));
+    }
+    weeks
+}
+
+/// An on/off switch: accent when on, a line colour when off.
+fn switch(
+    id: &'static str,
+    is_on: bool,
+    edit: fn(bool) -> Edit,
+    c: Colors,
+    cx: &mut Context<Root>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(44.))
+        .h(px(22.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .when(is_on, |track| track.justify_end())
+        .p(px(2.))
+        .rounded_full()
+        .bg(if is_on { c.accent } else { c.line })
+        .cursor_pointer()
+        .on_click(on(cx, Message::Draft(edit(!is_on))))
+        .child(div().size(px(18.)).rounded_full().bg(style::hex(0xFFFFFF)))
+}
+
+fn attendees(root: &Root, draft: &Draft, c: Colors, cx: &mut Context<Root>) -> Div {
+    div()
+        .w_full()
+        .px(px(8.))
+        .py(px(2.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(c.line)
+        .bg(c.panel2)
+        .child(compose::recipients(
+            root,
+            Field::Attendees,
+            ATTENDEES,
+            &draft.attendees,
+            !draft.saving,
+            c,
+            cx,
+        ))
+}
+
+/// The accent-tinted square with the camera, beside a line about Teams.
+fn teams_badge(c: Colors) -> Div {
+    div()
+        .size(px(32.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.))
+        .bg(c.accent_soft)
+        .child(icon(icons::VIDEO, 16.0, c.accent))
+}
+
+/// A semibold line over a muted hint.
+fn titled(label: String, hint: String, c: Colors) -> Div {
+    div()
+        .min_w_0()
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+        .child(div().text_size(px(11.5)).text_color(c.muted).child(hint))
+}
+
+/// The small card from the drag-to-create design: title, when, Teams, people.
+fn quick_card(root: &Root, draft: &Draft, c: Colors, cx: &mut Context<Root>) -> Div {
+    let teams = floating(c, c.panel, 9.0)
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .px(px(10.))
+        .py(px(8.))
+        .child(teams_badge(c))
+        .child(
+            titled(
+                t!("event.teams").into(),
+                t!("event.join_link_short").into(),
+                c,
+            )
+            .flex_1(),
+        )
+        .child(switch("quick-teams", draft.teams, Edit::Teams, c, cx));
+    let actions = div()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .child(
+            plain_button("more-options", Message::Draft(Edit::Expand), c, cx)
+                .px(px(4.))
+                .py(px(6.))
+                .text_size(px(12.5))
+                .text_color(c.accent)
+                .child(t!("event.more").to_string()),
+        )
+        .child(div().flex_1())
+        .child(
+            plain_button("cancel-draft", Message::DiscardDraft, c, cx)
+                .h(px(32.))
+                .px(px(12.))
+                .child(t!("event.cancel").to_string()),
+        )
+        .child(
+            accent_button(
+                "save-draft",
+                (!draft.saving).then_some(Message::SaveDraft),
+                c,
+                cx,
+            )
+            .h(px(32.))
+            .px(px(14.))
+            .child(t!("event.save").to_string()),
+        );
+    floating(c, c.panel2, 12.0)
+        .w(px(320.))
+        .p(px(14.))
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        // A press on the card is not a press on the grid under it.
+        .occlude()
+        .child(
+            div()
+                .text_size(px(16.))
+                .font_weight(FontWeight::BOLD)
+                .child(root.field(DRAFT_TITLE)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(12.5))
+                .text_color(c.muted)
+                .child(icon(icons::CLOCK, 15.0, c.muted))
+                .child(draft.when()),
+        )
+        .child(teams)
+        .child(attendees(root, draft, c, cx))
+        .child(actions)
+}
+
+/// The full new-event form from the design.
+fn dialog(root: &Root, draft: &Draft, c: Colors, cx: &mut Context<Root>) -> Div {
+    let app = &root.app;
+    let section = |label: String, content: Div| {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(div().text_size(px(11.)).text_color(c.muted).child(label))
+            .child(content)
+    };
+    let field = || {
+        div()
+            .h(px(38.))
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(10.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(c.line)
+            .bg(c.panel2)
+    };
+    let bare = |name: &str| div().min_w_0().overflow_hidden().child(root.field(name));
+    // All day has no times to type: they are shown, not edited.
+    let time = |name: &str, value: &String| match draft.all_day {
+        true => div().w(px(46.)).text_color(c.muted).child(value.clone()),
+        false => bare(name).w(px(46.)),
+    };
+
+    let calendar = app.calendars.get(draft.calendar);
+    let calendar_button = outlined(
+        "draft-calendar",
+        (app.calendars.len() > 1 && draft.editing.is_none())
+            .then(|| Message::Draft(Edit::Calendar((draft.calendar + 1) % app.calendars.len()))),
+        c,
+        cx,
+    )
+    .h(px(28.))
+    .text_size(px(12.5))
+    .child(
+        div()
+            .size(px(10.))
+            .flex_none()
+            .rounded(px(3.))
+            .bg(style::SWATCHES[draft.calendar % style::SWATCHES.len()]),
+    )
+    .child(calendar.map_or(String::new(), |calendar| calendar.name.clone()));
+    let header = div()
+        .h(px(56.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .pl(px(22.))
+        .pr(px(12.))
+        .child(
+            div()
+                .text_size(px(15.))
+                .font_weight(FontWeight::BOLD)
+                .child(
+                    if draft.editing.is_some() {
+                        t!("event.edit_title")
+                    } else {
+                        t!("event.new_title")
+                    }
+                    .to_string(),
+                ),
+        )
+        .child(calendar_button)
+        .child(div().flex_1())
+        .child(icon_button(
+            "close-draft",
+            icons::CLOSE,
+            t!("event.close"),
+            Some(Message::DiscardDraft),
+            c,
+            cx,
+        ));
+
+    let repeat = match REPEATS[draft.repeat] {
+        None => t!("event.repeat_none"),
+        Some("Daily") => t!("event.repeat_daily"),
+        Some("Weekly") => t!("event.repeat_weekly"),
+        Some(_) => t!("event.repeat_monthly"),
+    };
+    let when = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .gap(px(8.))
+                .child(
+                    field()
+                        .child(icon(icons::CALENDAR, 15.0, c.muted))
+                        .child(bare(DRAFT_DATE).flex_1()),
+                )
+                .child(
+                    field()
+                        .child(icon(icons::CLOCK, 15.0, c.muted))
+                        .child(time(DRAFT_START, &draft.start))
+                        .child(div().text_color(c.muted).child("→"))
+                        .child(time(DRAFT_END, &draft.end))
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(c.muted)
+                                .whitespace_nowrap()
+                                .child(draft.duration()),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(8.))
+                .child(
+                    // A press takes the next choice, as it did before: there are only four.
+                    outlined(
+                        "draft-repeat",
+                        (!draft.recurring).then_some(Message::Draft(Edit::NextRepeat)),
+                        c,
+                        cx,
+                    )
+                    .h(px(38.))
+                    .flex_1()
+                    .child(icon(icons::REPEAT, 15.0, c.muted))
+                    .child(div().flex_1().child(repeat.to_string()))
+                    .child(icon(icons::CHEVRON_DOWN, 14.0, c.muted)),
+                )
+                .child(
+                    div()
+                        .h(px(38.))
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(4.))
+                        .child(switch("draft-all-day", draft.all_day, Edit::AllDay, c, cx))
+                        .child(t!("event.all_day").to_string()),
+                ),
+        );
+
+    let mut kind = |teams: bool, paths: &'static str, label: String, hint: String| {
+        let chosen = draft.teams == teams;
+        div()
+            .id(("meeting-type", teams as usize))
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .gap(px(10.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(if chosen { c.accent } else { c.line })
+            .bg(if chosen { c.accent_soft } else { c.panel2 })
+            .cursor_pointer()
+            .on_click(on(cx, Message::Draft(Edit::Teams(teams))))
+            .child(icon(paths, 18.0, if chosen { c.accent } else { c.muted }))
+            .child(titled(label, hint, c))
+    };
+    let kinds = div()
+        .flex()
+        .gap(px(8.))
+        .child(kind(
+            false,
+            icons::PIN,
+            t!("event.in_person").into(),
+            t!("event.in_person_hint").into(),
+        ))
+        .child(kind(
+            true,
+            icons::VIDEO,
+            t!("event.teams").into(),
+            t!("event.teams_hint").into(),
+        ));
+
+    let place = if draft.teams {
+        floating(c, c.panel2, 10.0)
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(14.))
+            .py(px(12.))
+            .child(teams_badge(c))
+            .child(titled(
+                t!("event.teams_link").into(),
+                t!("event.teams_link_hint").into(),
+                c,
+            ))
+    } else {
+        section(
+            t!("event.location").into(),
+            div().flex().child(
+                field()
+                    .child(icon(icons::PIN, 15.0, c.muted))
+                    .child(bare(DRAFT_LOCATION).flex_1()),
+            ),
+        )
+    };
+
+    let left = div()
+        .w(relative(0.525))
+        .flex()
+        .flex_col()
+        .gap(px(18.))
+        .child(
+            div()
+                .py(px(8.))
+                .text_size(px(22.))
+                .font_weight(FontWeight::BOLD)
+                .child(root.field(DRAFT_TITLE)),
+        )
+        .child(when)
+        .child(section(t!("event.meeting_type").into(), kinds))
+        .child(place);
+
+    let people = draft.attendees.chips.len();
+    let right = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(18.))
+        .child(section(
+            t!("event.attendees", count = people).into(),
+            attendees(root, draft, c, cx),
+        ))
+        .child(section(
+            t!("event.description").into(),
+            div().child(
+                div()
+                    // shortcut: a press below the last line does not reach the field, as in
+                    // the mail body; give `Input` a minimum height when that gets fixed there.
+                    .id("draft-description-box")
+                    .h(px(140.))
+                    .overflow_y_scroll()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(c.line)
+                    .bg(c.panel2)
+                    .child(root.field(DRAFT_DESCRIPTION)),
+            ),
+        ));
+
+    let reminder = match REMINDERS[draft.reminder] {
+        None => t!("event.reminder_none"),
+        Some(minutes) => t!("event.reminder", minutes = minutes),
+    };
+    let (show_as, swatch) = match SHOW_AS[draft.show_as] {
+        "Busy" => (t!("event.show_busy"), c.events[1].1),
+        "Tentative" => (t!("event.show_tentative"), c.events[1].0),
+        _ => (t!("event.show_free"), c.line),
+    };
+    let send = if draft.editing.is_some()
+        || draft.attendees.chips.is_empty() && draft.attendees.typing.trim().is_empty()
+    {
+        t!("event.save")
+    } else {
+        t!("event.send")
+    };
+    let footer = div()
+        .h(px(64.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .pl(px(24.))
+        .pr(px(16.))
+        .child(outline_button(
+            "draft-reminder",
+            icons::BELL,
+            reminder,
+            Some(Message::Draft(Edit::NextReminder)),
+            c,
+            cx,
+        ))
+        .child(
+            outlined(
+                "draft-show-as",
+                Some(Message::Draft(Edit::NextShowAs)),
+                c,
+                cx,
+            )
+            .h(px(30.))
+            .gap(px(6.))
+            .text_size(px(12.5))
+            .child(div().size(px(8.)).flex_none().rounded(px(2.)).bg(swatch))
+            .child(show_as.to_string()),
+        )
+        .child(div().flex_1())
+        .child(
+            plain_button("discard-draft", Message::DiscardDraft, c, cx)
+                .h(px(36.))
+                .px(px(14.))
+                .child(t!("event.discard").to_string()),
+        )
+        .child(key_hint("Ctrl ↵", c))
+        .child(
+            accent_button(
+                "send-draft",
+                (!draft.saving).then_some(Message::SaveDraft),
+                c,
+                cx,
+            )
+            .h(px(36.))
+            .px(px(16.))
+            .child(icon(icons::SENT, 16.0, c.on_accent))
+            .child(send.to_string()),
+        );
+
+    floating(c, c.panel, 14.0)
+        .w_full()
+        .max_w(px(980.))
+        .max_h_full()
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(hline(c))
+        .child(
+            div().id("event-form").min_h_0().overflow_y_scroll().child(
+                div()
+                    .flex()
+                    .gap(px(28.))
+                    .px(px(24.))
+                    .py(px(22.))
+                    .child(left)
+                    .child(right),
+            ),
+        )
+        .child(hline(c))
+        .child(footer)
+}
+
+/// The open event, as the design's right-hand panel.
+fn details(root: &Root, c: Colors, cx: &mut Context<Root>) -> Div {
+    let app = &root.app;
+    let pane = div().w(px(320.)).h_full().flex_none().bg(c.panel);
     let Some(event) = app.open_event() else {
-        return pane(empty_pane(icons::CALENDAR, t!("calendar.pick"), c));
+        return pane.child(empty_pane(
+            icons::CALENDAR,
+            t!("calendar.pick").to_string().into(),
+            c,
+        ));
     };
     let detail = app
         .event_detail
@@ -1790,91 +2150,104 @@ pub fn details<'a>(app: &'a App, c: Colors) -> Element<'a, Message> {
     let calendar = app
         .calendars
         .get(event.calendar)
-        .map_or("", |calendar| calendar.name.as_str());
+        .map_or(String::new(), |calendar| calendar.name.clone());
 
-    // Deleting asks once more: a second click on the same event confirms.
-    let delete: Element<'_, Message> = if app.deleting.as_ref() == Some(&event.id) {
-        row![
-            button(text(t!("event.cancel")).size(12.5).color(c.muted))
-                .padding([6, 8])
-                .style(style::icon_button(c))
-                .on_press(Message::CancelDelete),
-            outline_button(
-                icons::TRASH,
-                t!("calendar.delete_confirm"),
-                Some(Message::DeleteEvent),
-                c
-            ),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center)
-        .into()
-    } else {
-        icon_button(
-            icons::TRASH,
-            t!("calendar.delete"),
-            Some(Message::DeleteEvent),
-            c,
+    let mut head = div()
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(6.))
+                .bg(background)
+                .text_size(px(11.))
+                .font_family(MONO)
+                .text_color(foreground)
+                .child(calendar),
         )
-    };
-    let edit = (event.is_organizer && !event.is_cancelled).then(|| {
-        icon_button(
+        .child(div().flex_1());
+    if event.is_organizer && !event.is_cancelled {
+        head = head.child(icon_button(
+            "edit-event",
             icons::PEN,
             t!("calendar.edit"),
             detail.is_some().then_some(Message::EditEvent),
             c,
-        )
-    });
-    let mut parts: Vec<Element<'_, Message>> = vec![
-        row![
-            container(text(calendar).size(11).font(MONO).color(foreground))
-                .padding([3, 8])
-                .style(style::rounded(background, 6.0)),
-            space::horizontal(),
-        ]
-        .push(edit)
-        .push(delete)
-        .align_y(Alignment::Center)
-        .into(),
-    ];
+            cx,
+        ));
+    }
+    // Deleting asks once more: a second click on the same event confirms.
+    if app.deleting.as_ref() == Some(&event.id) {
+        head = head
+            .gap(px(4.))
+            .child(
+                plain_button("cancel-delete", Message::CancelDelete, c, cx)
+                    .px(px(8.))
+                    .py(px(6.))
+                    .text_size(px(12.5))
+                    .child(t!("event.cancel").to_string()),
+            )
+            .child(outline_button(
+                "confirm-delete",
+                icons::TRASH,
+                t!("calendar.delete_confirm"),
+                Some(Message::DeleteEvent),
+                c,
+                cx,
+            ));
+    } else {
+        head = head.child(icon_button(
+            "delete-event",
+            icons::TRASH,
+            t!("calendar.delete"),
+            Some(Message::DeleteEvent),
+            c,
+            cx,
+        ));
+    }
+    let mut parts = div().flex().flex_col().gap(px(18.)).p(px(20.)).child(head);
     if event.is_cancelled {
-        parts.push(
-            text(t!("calendar.cancelled"))
-                .size(12)
-                .font(weight(MONO, font::Weight::Semibold))
-                .color(c.accent)
-                .into(),
+        parts = parts.child(
+            div()
+                .text_size(px(12.))
+                .font_family(MONO)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c.accent)
+                .child(t!("calendar.cancelled").to_string()),
         );
     }
-    parts.push(
-        text(event.subject())
-            .size(19)
-            .font(weight(SANS, font::Weight::Bold))
-            .into(),
+    parts = parts.child(
+        div()
+            .text_size(px(19.))
+            .font_weight(FontWeight::BOLD)
+            .child(event.subject().into_owned()),
     );
 
-    let info = |paths: &'static str, value: String| -> Element<'_, Message> {
-        row![icon(paths, 16.0, c.muted), text(value)]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .into()
+    let info = |paths: &'static str, value: String| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(icon(paths, 16.0, c.muted))
+            .child(div().min_w_0().child(value))
     };
-    let mut rows = Vec::new();
+    let mut rows = div().flex().flex_col().gap(px(10.));
     if let Some(start) = event.starts_at() {
         let day = outlook::agenda_day(start.date_naive(), Local::now().date_naive());
-        rows.push(info(
+        rows = rows.child(info(
             icons::CLOCK,
             format!("{day} · {}", event.time_range()),
         ));
     }
     if !event.location().is_empty() {
-        rows.push(info(icons::PIN, event.location().to_owned()));
+        rows = rows.child(info(icons::PIN, event.location().to_owned()));
     }
     if event.recurring() {
-        rows.push(info(icons::REPEAT, t!("calendar.recurring").into()));
+        rows = rows.child(info(icons::REPEAT, t!("calendar.recurring").into()));
     }
     if event.is_reminder_on {
-        rows.push(info(
+        rows = rows.child(info(
             icons::BELL,
             t!(
                 "calendar.reminder",
@@ -1883,82 +2256,62 @@ pub fn details<'a>(app: &'a App, c: Colors) -> Element<'a, Message> {
             .into(),
         ));
     }
-    parts.push(column(rows).spacing(10).into());
+    parts = parts.child(rows);
 
     if let Some(url) = detail.and_then(|detail| detail.join_url.clone()) {
-        parts.push(
-            button(
-                row![
-                    icon(icons::VIDEO, 17.0, c.on_accent),
-                    text(t!("calendar.join")).font(weight(SANS, font::Weight::Semibold)),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .height(Length::Fill),
-            )
-            .width(Length::Fill)
-            .height(40)
-            .padding([0, 12])
-            .style(style::accent_button(c))
-            .on_press(Message::OpenLink(url))
-            .into(),
+        parts = parts.child(
+            accent_button("join", Some(Message::OpenLink(url)), c, cx)
+                .w_full()
+                .h(px(40.))
+                .px(px(12.))
+                .child(icon(icons::VIDEO, 17.0, c.on_accent))
+                .child(t!("calendar.join").to_string()),
         );
     }
 
     if !event.is_organizer && event.response_requested && !event.is_cancelled {
-        let answer = |action: &'static str, response: &str, label| -> Element<'_, Message> {
+        let mut answer = |action: &'static str, response: &str, label: String| {
             let chosen = event.response() == response;
-            button(
-                container(
-                    text(label)
-                        .size(12.5)
-                        .color(if chosen { c.text } else { c.muted })
-                        .font(if chosen {
-                            weight(SANS, font::Weight::Semibold)
-                        } else {
-                            SANS
-                        }),
-                )
-                .center(Length::Fill),
-            )
-            .width(Length::Fill)
-            .height(34)
-            .padding(0)
-            .style(style::segment_button(c, chosen))
-            .on_press(Message::Answer(action))
-            .into()
+            div()
+                .id(action)
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.5))
+                .text_color(if chosen { c.text } else { c.muted })
+                .when(chosen, |answer| {
+                    answer.bg(c.sel).font_weight(FontWeight::SEMIBOLD)
+                })
+                .cursor_pointer()
+                .hover(|answer| answer.bg(c.sel))
+                .on_click(on(cx, Message::Answer(action)))
+                .child(label)
         };
-        let vline = || rule::vertical(1).style(style::line(c));
-        parts.push(
-            container(
-                row![
-                    answer("accept", "Accepted", t!("calendar.accept")),
-                    vline(),
-                    answer(
-                        "tentativelyaccept",
-                        "TentativelyAccepted",
-                        t!("calendar.maybe")
-                    ),
-                    vline(),
-                    answer("decline", "Declined", t!("calendar.decline")),
-                ]
-                .height(34),
-            )
-            .padding(1)
-            .style(style::boxed(c.panel, c, 8.0))
-            .into(),
+        parts = parts.child(
+            div()
+                .h(px(36.))
+                .flex()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c.line)
+                .bg(c.panel)
+                .overflow_hidden()
+                .child(answer("accept", "Accepted", t!("calendar.accept").into()))
+                .child(rule(c))
+                .child(answer(
+                    "tentativelyaccept",
+                    "TentativelyAccepted",
+                    t!("calendar.maybe").into(),
+                ))
+                .child(rule(c))
+                .child(answer("decline", "Declined", t!("calendar.decline").into())),
         );
     }
 
     if let Some(detail) = detail.filter(|detail| !detail.attendees.is_empty()) {
-        let mut people = vec![
-            text(t!("calendar.attendees", count = detail.attendees.len()))
-                .size(11)
-                .font(MONO)
-                .color(c.muted)
-                .into(),
-        ];
-        people.extend(detail.attendees.iter().map(|(name, response)| {
+        let people = detail.attendees.iter().map(|(name, response)| {
             let (label, color) = match response.as_str() {
                 "Organizer" => (t!("calendar.organizer_role"), c.muted),
                 "Accepted" => (t!("calendar.accepted"), c.events[2].1),
@@ -1966,32 +2319,95 @@ pub fn details<'a>(app: &'a App, c: Colors) -> Element<'a, Message> {
                 "Declined" => (t!("calendar.declined"), c.muted),
                 _ => (t!("calendar.no_response"), c.muted),
             };
-            row![
-                style::avatar(name, 26.0),
-                text(name)
-                    .width(Length::Fill)
-                    .wrapping(text::Wrapping::None),
-                text(label).size(12).color(color),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .height(36)
-            .into()
-        }));
-        parts.push(column(people).into());
-    }
-
-    if let Some(detail) = detail.filter(|detail| !detail.note.is_empty()) {
-        parts.push(
-            container(body_view(&detail.note, None, app.dark))
-                .width(Length::Fill)
-                .padding(12)
-                .style(style::rounded(c.panel2, 8.0))
-                .into(),
+            div()
+                .h(px(36.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(style::avatar(name, 26.0))
+                .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(color)
+                        .child(label.to_string()),
+                )
+        });
+        parts = parts.child(
+            div()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_family(MONO)
+                        .text_color(c.muted)
+                        .child(
+                            t!("calendar.attendees", count = detail.attendees.len()).to_string(),
+                        ),
+                )
+                .children(people),
         );
     }
 
-    pane(scrollable(column(parts).spacing(18).padding(20)).into())
+    if let Some(detail) = detail.filter(|detail| !detail.note.is_empty()) {
+        parts = parts.child(
+            div()
+                .w_full()
+                .p(px(12.))
+                .rounded(px(8.))
+                .bg(c.panel2)
+                .child(mail::body(&detail.note, None, app.dark, cx)),
+        );
+    }
+
+    pane.child(
+        div()
+            .id("event-details")
+            .size_full()
+            .overflow_y_scroll()
+            .child(parts),
+    )
+}
+
+/// The sidebar, the grid and the open event.
+pub fn view(root: &Root, c: Colors, cx: &mut Context<Root>) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .child(sidebar(&root.app, c, cx))
+        .child(vline(c))
+        .child(grid(root, c, cx))
+        .child(vline(c))
+        .child(details(root, c, cx))
+        .into_any_element()
+}
+
+/// The full form of a new or edited event, over a dimmed window.
+pub fn overlay(root: &Root, c: Colors, cx: &mut Context<Root>) -> Option<AnyElement> {
+    let draft = root.app.draft.as_ref().filter(|draft| !draft.quick)?;
+    if root.app.view != View::Calendar {
+        return None;
+    }
+    Some(
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(64.))
+            .px(px(24.))
+            .pb(px(24.))
+            .bg(gpui::rgba(0x0506089E))
+            // Nothing under the dialog is to be pressed, hovered or scrolled.
+            .occlude()
+            .child(dialog(root, draft, c, cx))
+            .into_any_element(),
+    )
 }
 
 #[cfg(test)]

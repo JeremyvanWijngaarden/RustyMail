@@ -18,6 +18,13 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      # GPUI links xcb and xkbcommon and reads Wayland and font headers while building.
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libfontconfig1-dev libfreetype-dev
+
       # Keeps compiled dependencies between runs; only RustyMail itself is rebuilt.
       - uses: Swatinem/rust-cache@v2
 

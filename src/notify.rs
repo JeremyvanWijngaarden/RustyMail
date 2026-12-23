@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use iced::futures::{SinkExt, Stream, StreamExt};
+use futures::{SinkExt, StreamExt};
 use rust_i18n::t;
 use zbus::Variant;
 
@@ -70,7 +70,7 @@ pub fn for_new_mail(mails: &[Mail]) -> Vec<(Note, Vec<String>, Clicked)> {
 
 /// One connection for every notification: GNOME lets only the connection that showed a
 /// notification close it, and tells that connection alone about clicks. Blocks the first time.
-fn connection() -> Option<&'static zbus::Connection> {
+pub(crate) fn connection() -> Option<&'static zbus::Connection> {
     static CONNECTION: OnceLock<Option<zbus::Connection>> = OnceLock::new();
     CONNECTION
         .get_or_init(|| zbus::block_on(zbus::Connection::session()).ok())
@@ -121,8 +121,8 @@ pub fn withdraw(id: u32) {
 }
 
 /// Clicks on and closings of notifications, for a subscription.
-pub fn events() -> impl Stream<Item = Event> {
-    iced::stream::channel(8, async |mut events| {
+pub async fn events(mut events: futures::channel::mpsc::Sender<Event>) {
+    {
         let Some(connection) = crate::background(connection).await else {
             return;
         };
@@ -152,7 +152,7 @@ pub fn events() -> impl Stream<Item = Event> {
                 return;
             }
         }
-    })
+    }
 }
 
 /// The sender writes subject and preview, and many desktops read the body as markup.

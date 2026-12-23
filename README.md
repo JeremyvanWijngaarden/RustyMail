@@ -7,7 +7,7 @@
 
 > The banner shows the planned design. People, Tasks, the Focused/Other tabs, quick reply and multiple accounts are on the [roadmap](#roadmap) and not in the app yet.
 
-A fast, native Outlook client for Linux, written in Rust with [iced](https://iced.rs).
+A fast, native Outlook client for Linux, written in Rust with [GPUI](https://gpui.rs).
 
 RustyMail uses your normal Outlook Web sign-in, so it works with work and school Microsoft 365 accounts. You don't need an app registration or admin consent.
 
@@ -17,7 +17,7 @@ RustyMail uses your normal Outlook Web sign-in, so it works with work and school
 - Search
 - Read mail with a clean HTML rendering, and open links in your browser
 - Attachments, including a built-in PDF viewer
-- New mail, reply, reply all and forward
+- New mail, reply, reply all and forward, with files attached from a file dialog or dragged onto the mail
 - Archive, delete and flag
 - Calendar: day, work week, week and month views of all your calendars, with a small month to jump around
 - New events and Teams meetings with attendees, from the New event button or by dragging out a time in the grid
@@ -51,7 +51,7 @@ chmod +x rustymail-linux-amd64
 
 On first start it offers to install itself to `~/.local/share/rustymail` and add a menu entry. From then on it updates itself.
 
-**Requirements:** Linux x86_64 and a Chromium-based browser (Google Chrome, Chromium, …). To use a browser that isn't on your `PATH`, set `RUSTYMAIL_BROWSER=/path/to/browser`.
+**Requirements:** Linux x86_64, a working Vulkan driver (Mesa or your GPU vendor's; RustyMail draws on the GPU) and a Chromium-based browser (Google Chrome, Chromium, …). To use a browser that isn't on your `PATH`, set `RUSTYMAIL_BROWSER=/path/to/browser`.
 
 ### AppImage or Flatpak
 
@@ -65,7 +65,10 @@ Both use the browser installed on your system; the Flatpak starts it outside its
 
 ### Build from source
 
+On Debian or Ubuntu, install what GPUI builds against first (other distros have the same libraries under their own names):
+
 ```sh
+sudo apt install libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libfreetype-dev
 cargo build --release
 ./target/release/RustyMail
 ```

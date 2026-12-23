@@ -4,16 +4,13 @@
 
 use std::borrow::Cow;
 
-use iced::widget::{
-    button, column, container, mouse_area, row, rule, scrollable, space, stack, text, text_input,
-    toggler,
-};
-use iced::{Alignment, Element, Length, Padding, font};
+use gpui::{AnyElement, Context, Div, FontWeight, div, prelude::*, px};
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 
-use crate::style::{self, Colors, MONO, SANS, icon, icons, weight};
-use crate::{App, Message, update};
+use crate::style::{self, Colors, MONO, icon, icons};
+use crate::ui::{Root, hline, icon_button, on, vline};
+use crate::{App, Message};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -66,7 +63,11 @@ pub enum Section {
 }
 
 fn file() -> Option<std::path::PathBuf> {
-    Some(update::data_dir().ok()?.join("rustymail/settings.json"))
+    Some(
+        crate::update::data_dir()
+            .ok()?
+            .join("rustymail/settings.json"),
+    )
 }
 
 pub fn load() -> Settings {
@@ -77,133 +78,208 @@ pub fn save(settings: &Settings) {
     crate::cache::save(file(), settings);
 }
 
+/// 1234567 → "1.2 MB", as the design writes sizes.
+fn human_size(bytes: u64) -> String {
+    match bytes {
+        ..1_000 => format!("{bytes} B"),
+        1_000..1_000_000 => format!("{:.0} KB", bytes as f64 / 1e3),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1e6),
+        _ => format!("{:.1} GB", bytes as f64 / 1e9),
+    }
+}
+
+const SHARED: &str = "shared-mailbox";
+
+pub fn bind(root: &mut Root, cx: &mut Context<Root>) {
+    root.bind(
+        cx,
+        (SHARED, t!("settings.shared_placeholder").into(), false),
+        |app| app.settings.then_some(&app.shared_typing),
+        Message::SharedTyping,
+        Some(Message::AddShared),
+    );
+}
+
 /// The dialog over the dimmed app; a click beside it closes it.
-pub fn dialog(app: &App, c: Colors) -> Element<'_, Message> {
-    let line = || rule::horizontal(1).style(style::line(c));
-    let header = container(
-        row![
-            icon(icons::SETTINGS, 17.0, c.accent),
-            text(t!("settings.title"))
-                .size(15)
-                .font(weight(SANS, font::Weight::Bold)),
-            space::horizontal(),
-            container(text("Ctrl ,").size(11).font(MONO).color(c.muted))
-                .padding([3, 6])
-                .style(style::boxed(c.panel2, c, 5.0)),
-            crate::icon_button(
-                icons::CLOSE,
-                t!("settings.close"),
-                Some(Message::ToggleSettings),
-                c
-            ),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .center_y(52)
-    .padding(Padding::ZERO.left(20.0).right(12.0));
-
-    let body = row![
-        nav(app.settings_section, c),
-        rule::vertical(1).style(style::line(c)),
-        container(scrollable(section(app, c)).height(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(style::pane(c.bg, c)),
-    ];
-    let panel = container(column![header, line(), body.height(Length::Fill)])
-        .max_width(920)
-        .max_height(800)
-        .style(style::floating(c, c.panel, 14.0));
-    // The panel swallows its own clicks, so only one beside it reaches the backdrop.
-    let panel = mouse_area(panel).on_press(Message::Noop);
-    let backdrop = mouse_area(
-        container(space())
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(style::backdrop),
-    )
-    .on_press(Message::ToggleSettings);
-    stack![
-        backdrop,
-        container(panel)
-            .center_x(Length::Fill)
-            .height(Length::Fill)
-            .padding(Padding::new(24.0).top(40.0)),
-    ]
-    .into()
-}
-
-fn nav<'a>(chosen: Section, c: Colors) -> Element<'a, Message> {
-    let item = |section: Section, paths: &'static str, label: Cow<'static, str>| {
-        let on = section == chosen;
-        button(
-            row![
-                icon(paths, 16.0, if on { c.accent } else { c.muted }),
-                text(label).font(weight(
-                    SANS,
-                    if on {
-                        font::Weight::Semibold
-                    } else {
-                        font::Weight::Medium
-                    }
-                )),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
+pub fn overlay(root: &Root, c: Colors, cx: &mut Context<Root>) -> Option<AnyElement> {
+    let app = &root.app;
+    if !app.settings {
+        return None;
+    }
+    let header = div()
+        .h(px(52.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .pl(px(20.))
+        .pr(px(12.))
+        .child(icon(icons::SETTINGS, 17.0, c.accent))
+        .child(
+            div()
+                .text_size(px(15.))
+                .font_weight(FontWeight::BOLD)
+                .child(t!("settings.title").to_string()),
         )
-        .width(Length::Fill)
-        .height(34)
-        .padding([0, 10])
-        .style(style::nav_button(c, on))
-        .on_press(Message::SettingsSection(section))
-    };
-    container(
-        column![
-            item(Section::General, icons::SETTINGS, t!("settings.general")),
-            item(
-                Section::Notifications,
-                icons::BELL,
-                t!("settings.notifications_section")
-            ),
-            item(Section::Storage, icons::ARCHIVE, t!("settings.storage")),
-            item(Section::About, icons::DRAFT, t!("settings.about")),
-            space::vertical(),
-            row![
-                icon(icons::CHECK, 13.0, c.muted),
-                text(t!("settings.autosave")).size(11.5).color(c.muted),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .padding([8, 10]),
-        ]
-        .spacing(2),
+        .child(div().flex_1())
+        .child(
+            div()
+                .px(px(6.))
+                .py(px(3.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(c.line)
+                .bg(c.panel2)
+                .text_size(px(11.))
+                .font_family(MONO)
+                .text_color(c.muted)
+                .child("Ctrl ,"),
+        )
+        .child(icon_button(
+            "close-settings",
+            icons::CLOSE,
+            t!("settings.close"),
+            Some(Message::ToggleSettings),
+            c,
+            cx,
+        ));
+    let body = div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .child(nav(app.settings_section, c, cx))
+        .child(vline(c))
+        .child(
+            div()
+                .id("settings-page")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_y_scroll()
+                .bg(c.bg)
+                .child(section(root, c, cx)),
+        );
+    let panel = div()
+        .id("settings-panel")
+        .w_full()
+        .max_w(px(920.))
+        .h_full()
+        .max_h(px(800.))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .rounded(px(14.))
+        .border_1()
+        .border_color(c.line)
+        .bg(c.panel)
+        .shadow_lg()
+        // The panel keeps its own clicks, so only one beside it reaches the backdrop.
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(header)
+        .child(hline(c))
+        .child(body);
+    Some(
+        div()
+            .id("settings-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .justify_center()
+            .px(px(24.))
+            .pt(px(40.))
+            .pb(px(24.))
+            .bg(gpui::black().opacity(0.45))
+            .on_click(on(cx, Message::ToggleSettings))
+            .child(panel)
+            .into_any_element(),
     )
-    .width(220)
-    .height(Length::Fill)
-    .padding([14, 10])
-    .style(style::pane(c.panel2, c))
-    .into()
 }
 
-fn section(app: &App, c: Colors) -> Element<'_, Message> {
-    let (title, groups): (Cow<'static, str>, Vec<Element<'_, Message>>) = match app.settings_section
-    {
+fn nav(chosen: Section, c: Colors, cx: &mut Context<Root>) -> Div {
+    let mut item = |section: Section, paths, label: Cow<'static, str>| {
+        let on_it = section == chosen;
+        div()
+            .id(label.to_string())
+            .h(px(34.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(10.))
+            .rounded(px(7.))
+            .cursor_pointer()
+            .font_weight(if on_it {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .when(on_it, |item| item.bg(c.sel))
+            .hover(|item| item.bg(c.sel))
+            .on_click(on(cx, Message::SettingsSection(section)))
+            .child(icon(paths, 16.0, if on_it { c.accent } else { c.muted }))
+            .child(label.to_string())
+    };
+    let general = item(Section::General, icons::SETTINGS, t!("settings.general"));
+    let notifications = item(
+        Section::Notifications,
+        icons::BELL,
+        t!("settings.notifications_section"),
+    );
+    let storage = item(Section::Storage, icons::ARCHIVE, t!("settings.storage"));
+    let about = item(Section::About, icons::DRAFT, t!("settings.about"));
+    div()
+        .w(px(220.))
+        .h_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .px(px(10.))
+        .py(px(14.))
+        .bg(c.panel2)
+        .child(general)
+        .child(notifications)
+        .child(storage)
+        .child(about)
+        .child(div().flex_1())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(10.))
+                .py(px(8.))
+                .text_size(px(11.5))
+                .text_color(c.muted)
+                .child(icon(icons::CHECK, 13.0, c.muted))
+                .child(t!("settings.autosave").to_string()),
+        )
+}
+
+fn section(root: &Root, c: Colors, cx: &mut Context<Root>) -> Div {
+    let app = &root.app;
+    let (title, groups) = match app.settings_section {
         Section::General => (
             t!("settings.general"),
             vec![
                 group(
                     t!("settings.appearance"),
-                    vec![theme_picker(app.prefs.theme, c)],
+                    vec![theme_picker(app.prefs.theme, c, cx)],
                     c,
                 ),
-                group(t!("settings.shared"), shared(app, c), c),
+                group(t!("settings.shared"), shared(root, c, cx), c),
                 group(
                     t!("settings.reading"),
                     vec![setting(
                         t!("settings.load_images"),
                         t!("settings.load_images_hint"),
-                        switch(app.prefs.load_images, Message::SetLoadImages, c),
+                        switch(
+                            "load-images",
+                            app.prefs.load_images,
+                            Message::SetLoadImages,
+                            c,
+                            cx,
+                        ),
                         c,
                     )],
                     c,
@@ -217,257 +293,313 @@ fn section(app: &App, c: Colors) -> Element<'_, Message> {
                 vec![setting(
                     t!("settings.notifications"),
                     t!("settings.notifications_hint"),
-                    switch(app.prefs.notifications, Message::SetNotifications, c),
+                    switch(
+                        "notifications",
+                        app.prefs.notifications,
+                        Message::SetNotifications,
+                        c,
+                        cx,
+                    ),
                     c,
                 )],
                 c,
             )],
         ),
-        Section::Storage => (t!("settings.storage"), storage(app, c)),
-        Section::About => (t!("settings.about"), vec![about(c)]),
+        Section::Storage => (t!("settings.storage"), storage(app, c, cx)),
+        Section::About => (t!("settings.about"), vec![about(c, cx)]),
     };
-    let mut page = column![
-        text(title)
-            .size(18)
-            .font(weight(SANS, font::Weight::Bold))
-            .color(c.text)
-    ]
-    .spacing(18)
-    .padding([22, 28]);
-    for group in groups {
-        page = page.push(group);
-    }
-    page.into()
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(18.))
+        .px(px(28.))
+        .py(px(22.))
+        .child(
+            div()
+                .text_size(px(18.))
+                .font_weight(FontWeight::BOLD)
+                .child(title.to_string()),
+        )
+        .children(groups)
 }
 
 /// A titled card of rows, ruled between them, as in the design.
-fn group<'a>(
-    title: Cow<'static, str>,
-    rows: Vec<Element<'a, Message>>,
-    c: Colors,
-) -> Element<'a, Message> {
-    let mut card = column![];
+fn group(title: Cow<'static, str>, rows: Vec<AnyElement>, c: Colors) -> Div {
+    let mut card = div()
+        .px(px(16.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(c.line)
+        .bg(c.panel);
     for (at, item) in rows.into_iter().enumerate() {
         if at > 0 {
-            card = card.push(rule::horizontal(1).style(style::line(c)));
+            card = card.child(hline(c));
         }
-        card = card.push(item);
+        card = card.child(item);
     }
-    column![
-        text(title).size(11).font(MONO).color(c.muted),
-        container(card)
-            .width(Length::Fill)
-            .padding([0, 16])
-            .style(style::boxed(c.panel, c, 10.0)),
-    ]
-    .spacing(6)
-    .into()
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_family(MONO)
+                .text_color(c.muted)
+                .child(title.to_string()),
+        )
+        .child(card)
 }
 
 /// A setting's name and hint on the left, its control on the right.
-fn setting<'a>(
+fn setting(
     name: Cow<'static, str>,
     hint: Cow<'static, str>,
-    control: Element<'a, Message>,
+    control: impl IntoElement,
     c: Colors,
-) -> Element<'a, Message> {
-    row![
-        column![
-            text(name)
-                .font(weight(SANS, font::Weight::Medium))
-                .color(c.text),
-            text(hint).size(12).color(c.muted),
-        ]
-        .spacing(1)
-        .width(Length::Fill),
-        control,
-    ]
-    .spacing(16)
-    .align_y(Alignment::Center)
-    .padding([12, 0])
-    .into()
+) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(16.))
+        .py(px(12.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(name.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(c.muted)
+                        .child(hint.to_string()),
+                ),
+        )
+        .child(control)
+        .into_any_element()
 }
 
 /// The shared mailboxes, each with a remove button, and a field to add one.
-fn shared(app: &App, c: Colors) -> Vec<Element<'_, Message>> {
-    let mut rows: Vec<Element<'_, Message>> = app
+fn shared(root: &Root, c: Colors, cx: &mut Context<Root>) -> Vec<AnyElement> {
+    let mut rows: Vec<AnyElement> = root
+        .app
         .prefs
         .shared
         .iter()
-        .map(|address| {
-            row![
-                icon(icons::MAIL, 16.0, c.muted),
-                text(address).color(c.text).width(Length::Fill),
-                secondary(
+        .enumerate()
+        .map(|(index, address)| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .py(px(10.))
+                .child(icon(icons::MAIL, 16.0, c.muted))
+                .child(div().flex_1().min_w_0().truncate().child(address.clone()))
+                .child(secondary(
+                    ("remove-shared", index),
                     t!("settings.shared_remove"),
                     Some(icons::TRASH),
                     Message::RemoveShared(address.clone()),
-                    c
-                ),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .padding([10, 0])
-            .into()
+                    c,
+                    cx,
+                ))
+                .into_any_element()
         })
         .collect();
     rows.push(
-        row![
-            container(
-                text_input(&t!("settings.shared_placeholder"), &app.shared_typing)
-                    .on_input(Message::SharedTyping)
-                    .on_submit(Message::AddShared)
-                    .style(style::bare_input(c))
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .py(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(c.line)
+                    .bg(c.panel2)
+                    .child(root.field(SHARED)),
             )
-            .width(Length::Fill)
-            .padding([2, 8])
-            .style(style::boxed(c.panel2, c, 6.0)),
-            secondary(
+            .child(secondary(
+                "add-shared",
                 t!("settings.shared_add"),
                 Some(icons::PLUS),
                 Message::AddShared,
-                c
-            ),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .padding([12, 0])
-        .into(),
+                c,
+                cx,
+            ))
+            .into_any_element(),
     );
     rows.push(
-        text(t!("settings.shared_hint"))
-            .size(12)
-            .color(c.muted)
-            .into(),
+        div()
+            .py(px(10.))
+            .text_size(px(12.))
+            .text_color(c.muted)
+            .child(t!("settings.shared_hint").to_string())
+            .into_any_element(),
     );
     rows
 }
 
-fn switch<'a>(on: bool, set: fn(bool) -> Message, c: Colors) -> Element<'a, Message> {
-    toggler(on)
-        .on_toggle(set)
-        .size(22)
-        .style(style::switch(c))
-        .into()
+/// An on/off switch.
+fn switch(
+    id: &'static str,
+    on_now: bool,
+    set: fn(bool) -> Message,
+    c: Colors,
+    cx: &mut Context<Root>,
+) -> impl IntoElement + use<> {
+    div()
+        .id(id)
+        .w(px(40.))
+        .h(px(22.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .p(px(2.))
+        .rounded_full()
+        .cursor_pointer()
+        .bg(if on_now { c.accent } else { c.line })
+        .when(on_now, |switch| switch.justify_end())
+        .on_click(on(cx, set(!on_now)))
+        .child(div().size(px(18.)).rounded_full().bg(c.panel))
 }
 
-fn secondary<'a>(
+fn secondary(
+    id: impl Into<gpui::ElementId>,
     label: Cow<'static, str>,
     paths: Option<&'static str>,
     press: Message,
     c: Colors,
-) -> Element<'a, Message> {
-    let mut content = row![].spacing(6).align_y(Alignment::Center);
-    if let Some(paths) = paths {
-        content = content.push(icon(paths, 14.0, c.text));
-    }
-    button(container(content.push(text(label).size(12.5))).center_y(Length::Fill))
-        .height(32)
-        .padding([0, 12])
-        .style(style::outline_button(c))
-        .on_press(press)
-        .into()
+    cx: &mut Context<Root>,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(32.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .px(px(12.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(c.line)
+        .text_size(px(12.5))
+        .cursor_pointer()
+        .hover(|button| button.bg(c.sel))
+        .on_click(on(cx, press))
+        .children(paths.map(|paths| icon(paths, 14.0, c.text)))
+        .child(label.to_string())
 }
 
-fn theme_picker<'a>(chosen: Theme, c: Colors) -> Element<'a, Message> {
-    let card = |theme: Theme, label: Cow<'static, str>| {
-        let on = theme == chosen;
-        button(
-            column![
-                preview(theme),
-                text(label).size(12.5).font(weight(
-                    SANS,
-                    if on {
-                        font::Weight::Semibold
-                    } else {
-                        font::Weight::Medium
-                    }
-                )),
-            ]
-            .spacing(6),
-        )
-        .width(Length::Fill)
-        .padding(6)
-        .style(style::theme_card(c, on))
-        .on_press(Message::SetTheme(theme))
+fn theme_picker(chosen: Theme, c: Colors, cx: &mut Context<Root>) -> AnyElement {
+    let mut card = |theme: Theme, label: Cow<'static, str>| {
+        let on_it = theme == chosen;
+        div()
+            .id(label.to_string())
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(6.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(if on_it { c.accent } else { c.line })
+            .cursor_pointer()
+            .text_size(px(12.5))
+            .font_weight(if on_it {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .on_click(on(cx, Message::SetTheme(theme)))
+            .child(preview(theme))
+            .child(label.to_string())
     };
-    column![
-        text(t!("settings.theme"))
-            .font(weight(SANS, font::Weight::Medium))
-            .color(c.text),
-        row![
-            card(Theme::Light, t!("settings.theme_light")),
-            card(Theme::Dark, t!("settings.theme_dark")),
-            card(Theme::System, t!("settings.theme_system")),
-        ]
-        .spacing(10),
-    ]
-    .spacing(10)
-    .padding([14, 0])
-    .into()
+    let light = card(Theme::Light, t!("settings.theme_light"));
+    let dark = card(Theme::Dark, t!("settings.theme_dark"));
+    let system = card(Theme::System, t!("settings.theme_system"));
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .py(px(14.))
+        .child(
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .child(t!("settings.theme").to_string()),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(10.))
+                .child(light)
+                .child(dark)
+                .child(system),
+        )
+        .into_any_element()
 }
 
 /// The little window drawn on each theme card, in that theme's own colors.
-fn preview<'a>(theme: Theme) -> Element<'a, Message> {
-    let window = |p: Colors| -> Element<'a, Message> {
-        let bar = |portion: u16, height: f32, color| {
-            row![
-                container(space())
-                    .width(Length::FillPortion(portion))
-                    .height(height)
-                    .style(style::rounded(color, 3.0)),
-                space().width(Length::FillPortion(100 - portion)),
-            ]
+fn preview(theme: Theme) -> Div {
+    let window = |p: Colors| {
+        let bar = |width: f32, height: f32, color| {
+            div()
+                .w(gpui::relative(width))
+                .h(px(height))
+                .rounded(px(3.))
+                .bg(color)
         };
-        row![
-            container(space())
-                .width(Length::FillPortion(22))
-                .height(Length::Fill)
-                .style(style::pane(p.panel, p)),
-            column![
-                bar(60, 6.0, p.accent),
-                bar(85, 5.0, p.line),
-                bar(70, 5.0, p.line)
-            ]
-            .spacing(5)
-            .padding(8)
-            .width(Length::FillPortion(78)),
-        ]
-        .into()
+        div()
+            .size_full()
+            .flex()
+            .child(div().w(gpui::relative(0.22)).h_full().bg(p.panel))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .p(px(8.))
+                    .child(bar(0.6, 6.0, p.accent))
+                    .child(bar(0.85, 5.0, p.line))
+                    .child(bar(0.7, 5.0, p.line)),
+            )
     };
-    let inside: Element<'a, Message> = match theme {
+    let inside = match theme {
         Theme::Light => window(style::LIGHT),
         Theme::Dark => window(style::DARK),
-        Theme::System => row![
-            container(space())
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(style::rounded(style::LIGHT.bg, 0.0)),
-            container(space())
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(style::rounded(style::DARK.panel, 0.0)),
-        ]
-        .into(),
+        Theme::System => div()
+            .size_full()
+            .flex()
+            .child(div().flex_1().h_full().bg(style::LIGHT.bg))
+            .child(div().flex_1().h_full().bg(style::DARK.panel)),
     };
-    let background = if theme == Theme::Dark {
-        style::DARK.panel
-    } else {
-        style::LIGHT.bg
-    };
-    container(inside)
-        .width(Length::Fill)
-        .height(62)
-        .clip(true)
-        .style(style::rounded(background, 7.0))
-        .into()
+    div()
+        .h(px(62.))
+        .overflow_hidden()
+        .rounded(px(7.))
+        .bg(if theme == Theme::Dark {
+            style::DARK.panel
+        } else {
+            style::LIGHT.bg
+        })
+        .child(inside)
 }
 
-fn storage(app: &App, c: Colors) -> Vec<Element<'_, Message>> {
+fn storage(app: &App, c: Colors, cx: &mut Context<Root>) -> Vec<Div> {
     let status = match app.synced {
         Some(at) => {
-            let minutes = (chrono::Local::now() - at).num_minutes();
-            let ago = match minutes {
+            let ago = match (chrono::Local::now() - at).num_minutes() {
                 ..1 => t!("settings.just_now"),
                 minutes => t!("settings.minutes_ago", count = minutes),
             };
@@ -475,71 +607,94 @@ fn storage(app: &App, c: Colors) -> Vec<Element<'_, Message>> {
         }
         None => t!("settings.not_synced"),
     };
-    let dot = container(space())
-        .width(7)
-        .height(7)
-        .style(style::rounded(style::hex(0x3FB97A), 4.0));
-    let sync = row![
-        column![
-            text(t!("settings.sync_status"))
-                .font(weight(SANS, font::Weight::Medium))
-                .color(c.text),
-            row![dot, text(status).size(12).color(c.muted)]
-                .spacing(6)
-                .align_y(Alignment::Center),
-        ]
-        .spacing(1)
-        .width(Length::Fill),
-        secondary(
+    let sync = div()
+        .flex()
+        .items_center()
+        .gap(px(16.))
+        .py(px(12.))
+        .child(
+            div()
+                .flex_1()
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(t!("settings.sync_status").to_string()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .text_color(c.muted)
+                        .child(div().size(px(7.)).rounded_full().bg(style::hex(0x3FB97A)))
+                        .child(status.to_string()),
+                ),
+        )
+        .child(secondary(
+            "sync-now",
             t!("settings.sync_now"),
             Some(icons::REFRESH),
             Message::Tick,
-            c
-        ),
-    ]
-    .spacing(16)
-    .align_y(Alignment::Center)
-    .padding([12, 0]);
-
-    let size = column![
-        row![
-            text(human_size(app.cache_bytes))
-                .size(22)
-                .font(weight(SANS, font::Weight::Bold))
-                .color(c.text),
-            text(t!("settings.stored")).color(c.muted),
-        ]
-        .spacing(8)
-        .align_y(Alignment::End),
-        text(t!("settings.cache_hint")).size(12).color(c.muted),
-    ]
-    .spacing(6)
-    .padding([16, 0]);
-    let clear = button(
-        container(
-            row![
-                icon(icons::TRASH, 14.0, style::hex(0xE0605A)),
-                text(t!("settings.clear_cache")).size(12.5),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
+            c,
+            cx,
+        ));
+    let size = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .py(px(16.))
+        .child(
+            div()
+                .flex()
+                .items_end()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(22.))
+                        .font_weight(FontWeight::BOLD)
+                        .child(human_size(app.cache_bytes)),
+                )
+                .child(
+                    div()
+                        .text_color(c.muted)
+                        .child(t!("settings.stored").to_string()),
+                ),
         )
-        .center_y(Length::Fill),
-    )
-    .height(32)
-    .padding([0, 12])
-    .style(style::danger_button(c))
-    .on_press(Message::ClearCache);
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(c.muted)
+                .child(t!("settings.cache_hint").to_string()),
+        );
+    let danger = style::hex(0xE0605A);
+    let clear = div()
+        .id("clear-cache")
+        .h(px(32.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .px(px(12.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(danger)
+        .text_size(px(12.5))
+        .cursor_pointer()
+        .hover(|button| button.bg(c.sel))
+        .on_click(on(cx, Message::ClearCache))
+        .child(icon(icons::TRASH, 14.0, danger))
+        .child(t!("settings.clear_cache").to_string());
     vec![
-        group(t!("settings.sync"), vec![sync.into()], c),
+        group(t!("settings.sync"), vec![sync.into_any_element()], c),
         group(
             t!("settings.offline_cache"),
             vec![
-                size.into(),
+                size.into_any_element(),
                 setting(
                     t!("settings.clear_cache"),
                     t!("settings.clear_hint"),
-                    clear.into(),
+                    clear,
                     c,
                 ),
             ],
@@ -548,54 +703,45 @@ fn storage(app: &App, c: Colors) -> Vec<Element<'_, Message>> {
     ]
 }
 
-fn about<'a>(c: Colors) -> Element<'a, Message> {
-    let logo = iced::widget::svg(iced::widget::svg::Handle::from_memory(
-        update::ICON.as_bytes(),
-    ))
-    .width(40)
-    .height(40);
-    let name = column![
-        text("RustyMail")
-            .size(15)
-            .font(weight(SANS, font::Weight::Bold))
-            .color(c.text),
-        text(format!("v{}", update::VERSION))
-            .size(11)
-            .font(MONO)
-            .color(c.muted),
-    ]
-    .spacing(2)
-    .width(Length::Fill);
-    group(
-        t!("settings.app"),
-        vec![
-            row![
-                logo,
-                name,
-                secondary(
-                    t!("settings.source"),
-                    Some(icons::EXTERNAL),
-                    Message::OpenProject,
-                    c
+fn about(c: Colors, cx: &mut Context<Root>) -> Div {
+    let row = div()
+        .flex()
+        .items_center()
+        .gap(px(14.))
+        .py(px(14.))
+        .child(
+            gpui::svg()
+                .path("app-icon")
+                .size(px(40.))
+                .flex_none()
+                .text_color(c.accent),
+        )
+        .child(
+            div()
+                .flex_1()
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::BOLD)
+                        .child("RustyMail"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_family(MONO)
+                        .text_color(c.muted)
+                        .child(format!("v{}", crate::update::VERSION)),
                 ),
-            ]
-            .spacing(14)
-            .align_y(Alignment::Center)
-            .padding([14, 0])
-            .into(),
-        ],
-        c,
-    )
-}
-
-/// 1234567 → "1.2 MB", as the design writes sizes.
-fn human_size(bytes: u64) -> String {
-    match bytes {
-        ..1_000 => format!("{bytes} B"),
-        1_000..1_000_000 => format!("{:.0} KB", bytes as f64 / 1e3),
-        1_000_000..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1e6),
-        _ => format!("{:.1} GB", bytes as f64 / 1e9),
-    }
+        )
+        .child(secondary(
+            "source",
+            t!("settings.source"),
+            Some(icons::EXTERNAL),
+            Message::OpenProject,
+            c,
+            cx,
+        ));
+    group(t!("settings.app"), vec![row.into_any_element()], c)
 }
 
 #[cfg(test)]
