@@ -1,14 +1,18 @@
 mod browser;
 mod cache;
 mod calendar;
+mod compose;
 mod contacts;
-mod dropdown;
 mod html;
+mod input;
+mod mail;
 mod notify;
 mod outlook;
 mod picker;
 mod settings;
 mod style;
+mod task;
+mod ui;
 mod update;
 
 use std::collections::{HashMap, HashSet};
@@ -18,17 +22,12 @@ use std::borrow::Cow;
 
 use rust_i18n::t;
 
-use iced::widget::{
-    button, column, container, image, mouse_area, rich_text, row, rule, scrollable, space, span,
-    stack, text, text_editor, text_input, tooltip,
-};
-use iced::window::{self, Direction};
-use iced::{Alignment, Element, Font, Length, Padding, Subscription, Task, font};
+use task::{Effect, Task};
 
 // Every text the user sees lives in locales/<language>.yml; English fills in what a language lacks.
 rust_i18n::i18n!("locales", fallback = "en");
 
-use style::{Colors, MONO, SANS, icon, icons, weight};
+use style::{Colors, icons};
 
 use outlook::{Calendar, Event, EventDetail, Folder, Mail, MailBody, Outlook};
 
@@ -66,7 +65,7 @@ impl Session {
 fn background<T: Send + 'static>(
     job: impl FnOnce() -> T + Send + 'static,
 ) -> impl Future<Output = T> {
-    let (sender, receiver) = iced::futures::channel::oneshot::channel();
+    let (sender, receiver) = futures::channel::oneshot::channel();
     std::thread::spawn(move || {
         let _ = sender.send(job());
     });
@@ -157,7 +156,7 @@ struct Compose {
     /// The Cc and Bcc lines are open.
     copies: bool,
     subject: String,
-    body: text_editor::Content,
+    body: String,
     /// Files to send along.
     files: Vec<outlook::Upload>,
     sending: bool,
@@ -179,7 +178,7 @@ impl Compose {
             bcc: Recipients::default(),
             copies: false,
             subject,
-            body: text_editor::Content::new(),
+            body: String::new(),
             files: Vec::new(),
             sending: false,
         }
@@ -231,7 +230,7 @@ struct App {
     /// The original HTML of the open message, for "Openen in browser".
     body_html: Option<String>,
     /// The loaded images of `body`, by span index.
-    images: HashMap<usize, image::Handle>,
+    images: HashMap<usize, Arc<gpui::Image>>,
     /// The user asked to load this mail's external images.
     show_images: bool,
     /// The address being typed under the settings' shared mailboxes.
@@ -297,7 +296,7 @@ struct Pdf {
     attachment: String,
     name: String,
     file: std::path::PathBuf,
-    pages: Vec<image::Handle>,
+    pages: Vec<std::path::PathBuf>,
 }
 
 impl App {
@@ -336,10 +335,8 @@ impl App {
 #[derive(Debug, Clone)]
 enum Message {
     Connected(Result<Session, String>),
-    ThemeMode(iced::theme::Mode),
+    ThemeMode(bool),
     /// Our own title bar: the window has no decorations of the desktop.
-    WindowDrag,
-    WindowResize(Direction),
     WindowMinimize,
     WindowToggleMaximize,
     WindowClose,
@@ -411,6 +408,8 @@ enum Message {
     AttachmentDone(Result<String, String>),
     /// Asks which files to send along with the compose.
     Attach,
+    /// Files dragged onto the compose.
+    Dropped(Vec<std::path::PathBuf>),
     Attached(Result<Vec<outlook::Upload>, String>),
     RemoveFile(usize),
     PdfRendered {
@@ -434,7 +433,7 @@ enum Message {
     RemoveRecipient(Field, usize),
     ShowCopies,
     EditSubject(String),
-    EditBody(text_editor::Action),
+    EditBody(String),
     Send,
     Sent(Result<(), String>),
     Discard,
@@ -530,12 +529,10 @@ fn boot() -> (App, Task<Message>) {
             .map(|outlook| Session(Arc::new(Mutex::new(outlook))))
             .map_err(|error| error.to_string())
     });
-    let theme = iced::system::theme().map(Message::ThemeMode);
     (
         app,
         Task::batch([
             Task::perform(connect, Message::Connected),
-            theme,
             match place {
                 update::Place::Installed => Task::done(Message::CheckUpdate),
                 _ => Task::none(),
@@ -609,7 +606,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             )
         }
         Message::Restarted(done) => match done {
-            Ok(()) => iced::exit(),
+            Ok(()) => Task::effect(Effect::Quit),
             Err(error) => {
                 app.status = t!("status.restart_failed", error = error).into();
                 Task::none()
@@ -619,13 +616,9 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             app.offer = Offer::Nothing;
             Task::none()
         }
-        Message::WindowDrag => window::latest().and_then(window::drag),
-        Message::WindowResize(direction) => {
-            window::latest().and_then(move |id| window::drag_resize(id, direction))
-        }
-        Message::WindowMinimize => window::latest().and_then(|id| window::minimize(id, true)),
-        Message::WindowToggleMaximize => window::latest().and_then(window::toggle_maximize),
-        Message::WindowClose => window::latest().and_then(window::close),
+        Message::WindowMinimize => Task::effect(Effect::Minimize),
+        Message::WindowToggleMaximize => Task::effect(Effect::ToggleMaximize),
+        Message::WindowClose => Task::effect(Effect::Close),
         Message::SearchInput(query) => {
             app.search = query;
             Task::none()
@@ -686,7 +679,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 _ => Task::none(),
             }
         }
-        Message::FocusSearch => iced::widget::operation::focus(SEARCH_FIELD),
+        Message::FocusSearch => Task::effect(Effect::Focus(SEARCH_FIELD)),
         Message::Archive | Message::Delete => {
             // The Delete key also arrives here, so ignore it while the mail view is hidden.
             if app.view != View::Mail || app.settings {
@@ -782,7 +775,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::ThemeMode(mode) => {
-            app.dark = mode == iced::theme::Mode::Dark;
+            app.dark = mode;
             Task::none()
         }
         Message::Connected(Err(error)) | Message::Folders(Err(error)) => {
@@ -1049,7 +1042,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 app.attachments = attachments;
                 for (at, span) in app.body.iter().enumerate() {
                     if let Some(bytes) = span.image.as_deref().and_then(data_uri) {
-                        app.images.insert(at, image::Handle::from_bytes(bytes));
+                        app.images.insert(at, picture(bytes));
                     }
                 }
                 if app.prefs.load_images {
@@ -1066,7 +1059,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if app.open.as_ref() == Some(&mail)
                 && let Ok(bytes) = bytes
             {
-                app.images.insert(at, image::Handle::from_bytes(bytes));
+                app.images.insert(at, picture(bytes));
             }
             Task::none()
         }
@@ -1144,7 +1137,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                         attachment,
                         name,
                         file,
-                        pages: pages.into_iter().map(image::Handle::from_path).collect(),
+                        pages,
                     });
                 }
                 Ok(Some(_)) => {} // the user moved on to another message
@@ -1283,11 +1276,11 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::EditBody(action) => {
             if let Some(compose) = &mut app.compose {
-                compose.body.perform(action);
+                compose.body = action;
             }
             Task::none()
         }
-        Message::Attach => {
+        message @ (Message::Attach | Message::Dropped(_)) => {
             let Some(compose) = &app.compose else {
                 return Task::none();
             };
@@ -1300,7 +1293,10 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             );
             Task::perform(
                 async move {
-                    let paths = picker::files(t!("compose.attach").into()).await?;
+                    let paths = match message {
+                        Message::Dropped(paths) => paths,
+                        _ => picker::files(t!("compose.attach").into()).await?,
+                    };
                     background(move || {
                         let mut files = Vec::new();
                         for path in paths {
@@ -1349,7 +1345,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             let (Some(session), Some(compose)) = (&app.session, &mut app.compose) else {
                 return Task::none();
             };
-            let text = compose.body.text();
+            let text = compose.body.clone();
             let files = compose.files.clone();
             type Job = Box<dyn FnOnce(&mut Outlook) -> browser::Result<()> + Send>;
             let answers = compose.answers.clone();
@@ -1429,7 +1425,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             else {
                 return Task::none(); // another app's notification
             };
-            let mut tasks = vec![window::latest().and_then(window::gain_focus)];
+            let mut tasks = vec![Task::effect(Effect::Raise)];
             app.view = View::Mail;
             if let Some(inbox) = app.folders.first().map(|inbox| inbox.id.clone())
                 && (app.folder.as_ref() != Some(&inbox) || app.searching.is_some())
@@ -1529,24 +1525,18 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if view != View::Calendar {
                 return Task::none();
             }
-            let scroll = iced::widget::operation::scroll_to(
-                calendar::GRID,
-                iced::widget::operation::AbsoluteOffset {
-                    x: None,
-                    y: Some(calendar::OPENS_AT),
-                },
-            );
+            let scroll = || Task::effect(Effect::ScrollTo(calendar::GRID, calendar::OPENS_AT));
             let Some(session) = &app.session else {
-                return scroll;
+                return scroll();
             };
             if app.calendars.is_empty() {
                 app.status = t!("status.loading_calendar").into();
                 let calendars = session.run(|outlook| outlook.calendars());
-                return Task::batch([scroll, Task::perform(calendars, Message::Calendars)]);
+                return Task::batch([scroll(), Task::perform(calendars, Message::Calendars)]);
             }
             match app.loaded {
-                None => Task::batch([scroll, load_events(app)]),
-                Some(_) => scroll,
+                None => Task::batch([scroll(), load_events(app)]),
+                Some(_) => scroll(),
             }
         }
         Message::Contacts(found) => {
@@ -1684,7 +1674,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             match calendar::Draft::from_event(event, detail, &app.calendars) {
                 Some(draft) => {
                     app.draft = Some(draft);
-                    iced::widget::operation::focus(calendar::DRAFT_TITLE)
+                    Task::effect(Effect::Focus(calendar::DRAFT_TITLE))
                 }
                 None => {
                     app.status = t!("status.cannot_edit").into();
@@ -1735,7 +1725,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 9 * 60
             };
             app.draft = Some(calendar::Draft::new(app.day, start, start + 60, false));
-            iced::widget::operation::focus(calendar::DRAFT_TITLE)
+            Task::effect(Effect::Focus(calendar::DRAFT_TITLE))
         }
         Message::GridHover(date, y) => {
             app.hover = Some((date, y));
@@ -1798,7 +1788,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             };
             let (start, end) = drag.minutes();
             app.draft = Some(calendar::Draft::new(drag.date, start, end, true));
-            iced::widget::operation::focus(calendar::DRAFT_TITLE)
+            Task::effect(Effect::Focus(calendar::DRAFT_TITLE))
         }
         Message::Draft(edit) => {
             if let Some(draft) = &mut app.draft {
@@ -1914,477 +1904,6 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
     }
 }
 
-fn view(app: &App) -> Element<'_, Message> {
-    let c = app.colors();
-    let line = || rule::horizontal(1).style(style::line(c));
-    let vline = || rule::vertical(1).style(style::line(c));
-
-    let header = container(
-        row![
-            iced::widget::svg(iced::widget::svg::Handle::from_memory(
-                update::ICON.as_bytes()
-            ))
-            .width(22)
-            .height(22),
-            text("RustyMail")
-                .size(14)
-                .font(weight(SANS, font::Weight::Bold)),
-            text(concat!("v", env!("CARGO_PKG_VERSION")))
-                .size(11)
-                .font(MONO)
-                .color(c.muted),
-            container(search_box(app, c)).center_x(Length::Fill),
-            icon(icons::REFRESH, 14.0, c.muted),
-            text(&app.status)
-                .size(12)
-                .color(c.muted)
-                .wrapping(text::Wrapping::None),
-            row![
-                icon_button(
-                    icons::MINIMIZE,
-                    t!("window.minimize"),
-                    Some(Message::WindowMinimize),
-                    c
-                ),
-                icon_button(
-                    icons::MAXIMIZE,
-                    t!("window.maximize"),
-                    Some(Message::WindowToggleMaximize),
-                    c
-                ),
-                icon_button(
-                    icons::CLOSE,
-                    t!("window.close"),
-                    Some(Message::WindowClose),
-                    c
-                ),
-            ]
-            .spacing(2),
-        ]
-        .spacing(9)
-        .align_y(Alignment::Center),
-    )
-    .center_y(44)
-    .padding(Padding {
-        top: 0.0,
-        right: 8.0,
-        bottom: 0.0,
-        left: 14.0,
-    })
-    .style(style::pane(c.panel2, c));
-    let header = mouse_area(header)
-        .on_press(Message::WindowDrag)
-        .on_double_click(Message::WindowToggleMaximize);
-
-    let reading: Element<'_, Message> = match (&app.compose, app.open_mail()) {
-        (Some(compose), _) => compose_view(compose, c),
-        (None, Some(mail)) => match &app.pdf {
-            Some(pdf) if pdf.mail == mail.id => pdf_view(pdf, c),
-            _ => reading_view(app, mail, c),
-        },
-        (None, None) => empty_pane(icons::MAIL, t!("reading.pick"), c),
-    };
-
-    let panes = match app.view {
-        View::Calendar => row![
-            calendar::sidebar(app, c),
-            vline(),
-            calendar::grid(app, c),
-            vline(),
-            calendar::details(app, c),
-        ],
-        View::Contacts => row![
-            contacts::list(app, c),
-            vline(),
-            pane_fill(contacts::details(app, c), c),
-        ],
-        View::Mail => row![
-            sidebar_view(app, c),
-            vline(),
-            list_view(app, c),
-            vline(),
-            pane_fill(reading, c),
-        ],
-    };
-    let content = column![
-        header,
-        line(),
-        offer_view(&app.offer, c),
-        row![rail_view(app, c), vline(), panes.height(Length::Fill)].height(Length::Fill),
-    ];
-    let content: Element<'_, Message> = if app.settings {
-        stack![content, settings::dialog(app, c)].into()
-    } else {
-        content.into()
-    };
-    match app
-        .draft
-        .as_ref()
-        .filter(|draft| app.view == View::Calendar && !draft.quick)
-    {
-        Some(draft) => stack![content, resize_edges(), calendar::dialog(app, draft, c)].into(),
-        None => stack![content, resize_edges()].into(),
-    }
-}
-
-fn pane_fill<'a>(content: Element<'a, Message>, c: Colors) -> Element<'a, Message> {
-    container(content)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(style::pane(c.panel, c))
-        .into()
-}
-
-fn empty_pane<'a>(paths: &'static str, hint: Cow<'a, str>, c: Colors) -> Element<'a, Message> {
-    container(
-        column![icon(paths, 32.0, c.muted), text(hint).color(c.muted)]
-            .spacing(10)
-            .align_x(Alignment::Center),
-    )
-    .center(Length::Fill)
-    .into()
-}
-
-/// The rail from the design: 48×52 tiles, the icon over its name, the unread count top right.
-fn rail_view(app: &App, c: Colors) -> Element<'_, Message> {
-    let unread = app
-        .folders
-        .first()
-        .map_or(0, |inbox| inbox.unread_item_count);
-    let item = |paths: &'static str, label: Cow<'static, str>, view: View, badge: u32| {
-        let chosen = app.view == view;
-        let tint = if chosen { c.accent } else { c.muted };
-        let tile = button(
-            container(
-                column![
-                    icon(paths, 20.0, tint),
-                    text(label)
-                        .size(10)
-                        .font(weight(SANS, font::Weight::Medium))
-                        .color(tint),
-                ]
-                .spacing(3)
-                .align_x(Alignment::Center),
-            )
-            .center(Length::Fill),
-        )
-        .width(48)
-        .height(52)
-        .padding(0)
-        .style(style::rail_button(c, chosen))
-        .on_press(Message::Show(view));
-        if badge == 0 {
-            return Element::from(tile);
-        }
-        let count = container(
-            text(badge.min(99).to_string())
-                .size(10)
-                .font(weight(SANS, font::Weight::Bold))
-                .color(c.on_accent),
-        )
-        .center_y(16)
-        .padding([0, 5])
-        .style(style::rounded(c.accent, 8.0));
-        stack![
-            tile,
-            container(count)
-                .align_right(48)
-                .height(52)
-                .padding(Padding::ZERO.top(2.0)),
-        ]
-        .into()
-    };
-    container(
-        column![
-            item(icons::MAIL, t!("rail.mail"), View::Mail, unread),
-            item(icons::CALENDAR, t!("rail.calendar"), View::Calendar, 0),
-            item(icons::PEOPLE, t!("rail.contacts"), View::Contacts, 0),
-            space::vertical(),
-            tooltip(
-                button(
-                    container(icon(
-                        icons::SETTINGS,
-                        20.0,
-                        if app.settings { c.accent } else { c.muted }
-                    ))
-                    .center(Length::Fill)
-                )
-                .width(48)
-                .height(44)
-                .padding(0)
-                .style(style::rail_button(c, app.settings))
-                .on_press(Message::ToggleSettings),
-                text(t!("settings.title")).size(12),
-                tooltip::Position::Right,
-            ),
-        ]
-        .spacing(4)
-        .height(Length::Fill)
-        .width(Length::Fill)
-        .align_x(Alignment::Center),
-    )
-    .width(56)
-    .height(Length::Fill)
-    .padding([10, 0])
-    .style(style::pane(c.panel2, c))
-    .into()
-}
-
-/// The search field from the design: Ctrl+K jumps here, Enter searches, × or Esc goes back.
-fn search_box(app: &App, c: Colors) -> Element<'_, Message> {
-    let end: Element<'_, Message> = if app.search.is_empty() && app.searching.is_none() {
-        container(text("Ctrl K").size(11).font(MONO))
-            .padding([3, 6])
-            .style(style::boxed(c.panel2, c, 5.0))
-            .into()
-    } else {
-        button(icon(icons::CLOSE, 14.0, c.muted))
-            .padding(4)
-            .style(style::icon_button(c))
-            .on_press(Message::ClearSearch)
-            .into()
-    };
-    container(
-        row![
-            icon(icons::SEARCH, 15.0, c.muted),
-            text_input(&t!("search.placeholder"), &app.search)
-                .id(SEARCH_FIELD)
-                .on_input(Message::SearchInput)
-                .on_submit(Message::Search)
-                .style(style::bare_input(c))
-                .padding(0)
-                .size(13),
-            end,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-    )
-    .height(30)
-    .max_width(560)
-    .padding(Padding {
-        top: 0.0,
-        right: 6.0,
-        bottom: 0.0,
-        left: 10.0,
-    })
-    .center_y(30)
-    .style(style::boxed(c.panel, c, 8.0))
-    .into()
-}
-
-/// The banner about installing or updating; nothing when there is no offer.
-fn offer_view(offer: &Offer, c: Colors) -> Element<'_, Message> {
-    type Action = Option<(Cow<'static, str>, Option<Message>)>;
-    let (message, action): (String, Action) = match offer {
-        Offer::Nothing => return space().height(0).into(),
-        Offer::Install => (
-            t!("offer.install_prompt").into(),
-            Some((t!("offer.install"), Some(Message::Install))),
-        ),
-        Offer::Installing => (t!("offer.installing").into(), None),
-        Offer::Update(found) => (
-            t!(
-                "offer.available",
-                new = found.version,
-                current = update::VERSION
-            )
-            .into(),
-            Some((t!("offer.update"), Some(Message::StartUpdate))),
-        ),
-        Offer::Downloading(version) => (t!("offer.downloading", version = version).into(), None),
-        Offer::Restart(text) => (
-            text.clone(),
-            Some((t!("offer.restart"), Some(Message::Restart))),
-        ),
-    };
-    let mut banner = row![
-        icon(icons::REFRESH, 15.0, c.accent),
-        text(message),
-        space::horizontal()
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
-    if let Some((label, on_press)) = action {
-        banner = banner.push(
-            button(
-                container(text(label).font(weight(SANS, font::Weight::Semibold)))
-                    .center_y(Length::Fill),
-            )
-            .height(28)
-            .padding([0, 12])
-            .style(style::accent_button(c))
-            .on_press_maybe(on_press),
-        );
-        banner = banner.push(
-            button(text(t!("offer.not_now")).color(c.muted))
-                .height(28)
-                .padding([6, 10])
-                .style(style::icon_button(c))
-                .on_press(Message::DismissOffer),
-        );
-    }
-    column![
-        container(banner)
-            .center_y(44)
-            .padding([0, 14])
-            .style(style::pane(c.accent_soft, c)),
-        rule::horizontal(1).style(style::line(c)),
-    ]
-    .into()
-}
-
-/// Thin invisible borders to resize the window by, as the desktop's frame is gone.
-fn resize_edges<'a>() -> Element<'a, Message> {
-    use iced::mouse::Interaction::{
-        ResizingDiagonallyDown as Down, ResizingDiagonallyUp as Up,
-        ResizingHorizontally as Sideways, ResizingVertically as Upright,
-    };
-    let (fill, edge) = (Length::Fill, Length::Fixed(5.0));
-    let grip = |direction: Direction, cursor, width: Length, height: Length| {
-        mouse_area(space().width(width).height(height))
-            .on_press(Message::WindowResize(direction))
-            .interaction(cursor)
-    };
-    column![
-        row![
-            grip(Direction::NorthWest, Down, edge, edge),
-            grip(Direction::North, Upright, fill, edge),
-            grip(Direction::NorthEast, Up, edge, edge),
-        ],
-        row![
-            grip(Direction::West, Sideways, edge, fill),
-            space::horizontal(),
-            grip(Direction::East, Sideways, edge, fill),
-        ]
-        .height(fill),
-        row![
-            grip(Direction::SouthWest, Up, edge, edge),
-            grip(Direction::South, Upright, fill, edge),
-            grip(Direction::SouthEast, Down, edge, edge),
-        ],
-    ]
-    .into()
-}
-
-fn sidebar_view(app: &App, c: Colors) -> Element<'_, Message> {
-    let new_mail = button(
-        row![
-            icon(icons::PEN, 16.0, c.on_accent),
-            text(t!("compose.new")).font(weight(SANS, font::Weight::Semibold)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .height(Length::Fill),
-    )
-    .height(38)
-    .width(Length::Fill)
-    .padding([0, 12])
-    .style(style::accent_button(c))
-    .on_press(Message::NewMail);
-
-    let folders = column(
-        visible_folders(&app.folders, &app.expanded).map(|(index, folder)| {
-            let chevron: Element<'_, Message> = if has_children(&app.folders, index) {
-                let open = app.expanded.contains(&folder.id);
-                button(icon(
-                    if open {
-                        icons::CHEVRON_DOWN
-                    } else {
-                        icons::CHEVRON_RIGHT
-                    },
-                    12.0,
-                    c.muted,
-                ))
-                .padding(2)
-                .style(style::icon_button(c))
-                .on_press(Message::ToggleFolder(folder.id.clone()))
-                .into()
-            } else {
-                space::horizontal().width(16).into()
-            };
-            let selected = app.folder.as_ref() == Some(&folder.id);
-            // A folded shared mailbox shows its inbox's count, which comes right after it.
-            let unread = match folder.is_shared_root() && !app.expanded.contains(&folder.id) {
-                true => app
-                    .folders
-                    .get(index + 1)
-                    .map_or(0, |inbox| inbox.unread_item_count),
-                false => folder.unread_item_count,
-            };
-            let name_font = if selected || unread > 0 {
-                weight(SANS, font::Weight::Semibold)
-            } else {
-                SANS
-            };
-            let count: Element<'_, Message> = match unread {
-                0 => space::horizontal().width(0).into(),
-                unread => text(unread.to_string())
-                    .size(11)
-                    .font(weight(MONO, font::Weight::Semibold))
-                    .color(c.accent)
-                    .into(),
-            };
-            let folder_button = button(
-                row![
-                    icon(
-                        folder_icon(index, folder),
-                        16.0,
-                        if selected { c.accent } else { c.muted }
-                    ),
-                    text(&folder.display_name)
-                        .font(name_font)
-                        .wrapping(text::Wrapping::None),
-                    space::horizontal(),
-                    count,
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center)
-                .height(Length::Fill),
-            )
-            .height(32)
-            .width(Length::Fill)
-            .padding([0, 10])
-            .style(style::row_button(c, selected, 7.0))
-            // A shared mailbox's heading holds no mail: it folds open like Outlook's.
-            .on_press(if folder.is_shared_root() {
-                Message::ToggleFolder(folder.id.clone())
-            } else {
-                Message::SelectFolder(folder.id.clone())
-            });
-            row![chevron, folder_button]
-                .align_y(Alignment::Center)
-                .padding(Padding::ZERO.left(14.0 * folder.depth as f32))
-                .into()
-        }),
-    )
-    .spacing(1);
-
-    container(
-        column![
-            new_mail,
-            container(
-                text(t!("sidebar.folders"))
-                    .size(11)
-                    .font(MONO)
-                    .color(c.muted)
-            )
-            .padding(Padding {
-                top: 14.0,
-                right: 10.0,
-                bottom: 6.0,
-                left: 10.0
-            }),
-            scrollable(folders).height(Length::Fill),
-        ]
-        .spacing(0),
-    )
-    .width(240)
-    .height(Length::Fill)
-    .padding([14, 10])
-    .style(style::pane(c.panel2, c))
-    .into()
-}
-
 fn has_children(folders: &[Folder], index: usize) -> bool {
     folders
         .get(index + 1)
@@ -2435,99 +1954,6 @@ fn folder_icon(index: usize, folder: &Folder) -> &'static str {
     }
 }
 
-fn list_view(app: &App, c: Colors) -> Element<'_, Message> {
-    let folder = app
-        .folders
-        .iter()
-        .find(|folder| app.folder.as_ref() == Some(&folder.id));
-    let (title, subtitle) = match &app.searching {
-        Some(query) => (
-            t!("list.search_results"),
-            format!("“{}”", style::clip(query, 24)),
-        ),
-        None => (
-            folder.map_or(Cow::Borrowed(""), |folder| {
-                folder.display_name.as_str().into()
-            }),
-            t!(
-                "list.unread",
-                count = folder.map_or(0, |folder| folder.unread_item_count)
-            )
-            .into(),
-        ),
-    };
-    let head = row![
-        text(title)
-            .size(16)
-            .font(weight(SANS, font::Weight::Bold))
-            .wrapping(text::Wrapping::None),
-        text(subtitle).size(11).font(MONO).color(c.muted),
-        space::horizontal(),
-        icon_button(icons::REFRESH, t!("list.refresh"), Some(Message::Tick), c),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    let today = chrono::Local::now().date_naive();
-    let mut items: Vec<Element<'_, Message>> = Vec::new();
-    let mut group = None;
-    for mail in &app.mails {
-        let at = mail.received_at();
-        // Search results come best match first, so day headings would jump around.
-        let label = at
-            .filter(|_| app.searching.is_none())
-            .map(|at| outlook::day_group(&at, today));
-        if label.is_some() && label != group {
-            items.push(
-                container(
-                    text(label.clone().unwrap_or_default())
-                        .size(11)
-                        .font(MONO)
-                        .color(c.muted),
-                )
-                .padding(Padding {
-                    top: 12.0,
-                    right: 16.0,
-                    bottom: 6.0,
-                    left: 16.0,
-                })
-                .into(),
-            );
-            group = label;
-        }
-        let time = at
-            .map(|at| outlook::list_time(&at, today))
-            .unwrap_or_default();
-        items.push(mail_row(mail, app.open.as_ref() == Some(&mail.id), time, c));
-    }
-
-    container(column![
-        container(head).center_y(52).padding(Padding {
-            top: 0.0,
-            right: 10.0,
-            bottom: 0.0,
-            left: 18.0
-        }),
-        rule::horizontal(1).style(style::line(c)),
-        scrollable(column(items).padding(Padding {
-            top: 0.0,
-            right: 6.0,
-            bottom: 8.0,
-            left: 6.0
-        }))
-        .on_scroll(|view| {
-            let left =
-                view.content_bounds().height - view.bounds().height - view.absolute_offset().y;
-            Message::ListScrolled(left < LOAD_MORE_WITHIN)
-        })
-        .height(Length::Fill),
-    ])
-    .width(380)
-    .height(Length::Fill)
-    .style(style::pane(c.panel, c))
-    .into()
-}
-
 /// A refresh fetches only the first page; the pages scrolled in below it stay, from the
 /// fresh page's oldest message on. Without that message among them the list is just the page.
 /// shortcut: mail deleted elsewhere below the first page stays listed until the folder is reopened.
@@ -2566,10 +1992,9 @@ fn withdraw_read(app: &mut App, read: impl Fn(&str) -> bool) -> Task<Message> {
         .into_iter()
         .partition::<Vec<_>, _>(|(mails, ..)| mails.iter().all(|mail| read(mail)));
     app.notified = kept;
-    Task::batch(
-        done.into_iter()
-            .map(|(_, id, _)| Task::future(background(move || notify::withdraw(id))).discard()),
-    )
+    Task::batch(done.into_iter().map(|(_, id, _)| {
+        Task::perform(background(move || notify::withdraw(id)), |()| Message::Noop)
+    }))
 }
 
 fn keep_older_pages(fresh: Vec<Mail>, known: &[Mail]) -> Vec<Mail> {
@@ -2587,322 +2012,6 @@ fn keep_older_pages(fresh: Vec<Mail>, known: &[Mail]) -> Vec<Mail> {
     let mut mails = fresh;
     mails.extend(older);
     mails
-}
-
-fn mail_row(mail: &Mail, selected: bool, time: String, c: Colors) -> Element<'_, Message> {
-    let unread = !mail.is_read;
-    let strong = weight(
-        SANS,
-        if unread {
-            font::Weight::Semibold
-        } else {
-            font::Weight::Medium
-        },
-    );
-    let dot: Element<'_, Message> = if unread {
-        container(space())
-            .width(6)
-            .height(6)
-            .style(style::rounded(c.accent, 3.0))
-            .into()
-    } else {
-        space().width(6).into()
-    };
-    let attachment: Element<'_, Message> = if mail.has_attachments {
-        icon(icons::ATTACHMENT, 13.0, c.muted)
-    } else {
-        space().width(0).into()
-    };
-    let flag: Element<'_, Message> = if mail.flagged() {
-        icon(icons::FLAG, 13.0, c.accent)
-    } else {
-        space().width(0).into()
-    };
-    let top = row![
-        text(style::clip(&mail.sender(), 32))
-            .font(strong)
-            .wrapping(text::Wrapping::None),
-        space::horizontal(),
-        attachment,
-        flag,
-        text(time)
-            .size(11)
-            .font(MONO)
-            .color(if unread { c.accent } else { c.muted }),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
-    let lines = column![
-        top,
-        text(style::clip(&mail.subject(), 40))
-            .font(strong)
-            .wrapping(text::Wrapping::None),
-        text(style::clip(mail.preview(), 52))
-            .size(12.5)
-            .color(c.muted)
-            .wrapping(text::Wrapping::None),
-    ]
-    .spacing(1);
-    button(
-        row![
-            container(dot).padding(Padding {
-                top: 13.0,
-                ..Padding::ZERO
-            }),
-            style::avatar(&mail.sender(), 32.0),
-            container(lines).width(Length::Fill).clip(true),
-        ]
-        .spacing(8),
-    )
-    .width(Length::Fill)
-    .padding(Padding {
-        top: 11.0,
-        right: 14.0,
-        bottom: 11.0,
-        left: 6.0,
-    })
-    .style(style::row_button(c, selected, 8.0))
-    .on_press(Message::Open(mail.id.clone()))
-    .into()
-}
-
-fn reading_view<'a>(app: &'a App, mail: &'a Mail, c: Colors) -> Element<'a, Message> {
-    let toolbar = row![
-        outline_button(
-            icons::REPLY,
-            t!("reading.reply"),
-            Some(Message::Respond(Respond::Reply)),
-            c
-        ),
-        outline_button(
-            icons::REPLY_ALL,
-            t!("reading.reply_all"),
-            Some(Message::Respond(Respond::ReplyAll)),
-            c
-        ),
-        outline_button(
-            icons::FORWARD,
-            t!("reading.forward"),
-            Some(Message::Respond(Respond::Forward)),
-            c
-        ),
-        container(rule::vertical(1).style(style::line(c))).height(20),
-        icon_button(
-            icons::ARCHIVE,
-            t!("reading.archive"),
-            Some(Message::Archive),
-            c
-        ),
-        tinted_icon_button(
-            icons::FLAG,
-            if mail.flagged() {
-                t!("reading.unflag")
-            } else {
-                t!("reading.flag")
-            },
-            Some(Message::ToggleFlag),
-            c,
-            if mail.flagged() { c.accent } else { c.muted },
-        ),
-        icon_button(icons::TRASH, t!("reading.delete"), Some(Message::Delete), c),
-        space::horizontal(),
-        outline_button(
-            icons::EXTERNAL,
-            t!("reading.open_in_browser"),
-            app.body_html.as_ref().map(|_| Message::OpenInBrowser),
-            c
-        ),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
-
-    let to: Element<'_, Message> = if app.body_to.is_empty() {
-        space().into()
-    } else {
-        text(t!("reading.to", names = app.body_to.join(", ")))
-            .size(12.5)
-            .color(c.muted)
-            .into()
-    };
-    let sender = row![
-        style::avatar(&mail.sender(), 40.0),
-        column![
-            text(mail.sender()).font(weight(SANS, font::Weight::Semibold)),
-            to
-        ]
-        .width(Length::Fill),
-        text(
-            mail.received_at()
-                .map(|at| outlook::long_time(&at, " · "))
-                .unwrap_or_default()
-        )
-        .size(11)
-        .font(MONO)
-        .color(c.muted),
-    ]
-    .spacing(12)
-    .align_y(Alignment::Center);
-
-    let attachments = row(app.attachments.iter().map(|attachment| {
-        let open = button(
-            row![
-                icon(icons::ATTACHMENT, 15.0, c.text),
-                text(&attachment.name)
-                    .size(12.5)
-                    .font(weight(SANS, font::Weight::Medium))
-                    .wrapping(text::Wrapping::None),
-                text(attachment.size_label())
-                    .size(11)
-                    .font(MONO)
-                    .color(c.muted),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .height(Length::Fill),
-        )
-        .height(30)
-        .padding([0, 10])
-        .style(style::outline_button(c))
-        .on_press(Message::Attachment {
-            id: attachment.id.clone(),
-            save: false,
-        });
-        row![
-            open,
-            icon_button(
-                icons::DOWNLOAD,
-                t!("attachment.save_downloads"),
-                Some(Message::Attachment {
-                    id: attachment.id.clone(),
-                    save: true,
-                }),
-                c
-            ),
-        ]
-        .spacing(2)
-        .align_y(Alignment::Center)
-        .into()
-    }))
-    .spacing(10)
-    .wrap();
-
-    column![
-        container(toolbar).height(52).padding([0, 16]).center_y(52),
-        rule::horizontal(1).style(style::line(c)),
-        scrollable(
-            column![
-                text(mail.subject())
-                    .size(22)
-                    .font(weight(SANS, font::Weight::Bold)),
-                sender,
-                attachments,
-                images_notice(app, c),
-                body_view(&app.body, Some(&app.images), app.dark),
-            ]
-            .spacing(18)
-            .padding([26, 32])
-            .max_width(820)
-        )
-        .height(Length::Fill),
-    ]
-    .into()
-}
-
-fn pdf_view(pdf: &Pdf, c: Colors) -> Element<'_, Message> {
-    let toolbar = row![
-        icon_button(icons::CLOSE, t!("pdf.back"), Some(Message::ClosePdf), c),
-        text(&pdf.name)
-            .font(weight(SANS, font::Weight::Semibold))
-            .wrapping(text::Wrapping::None),
-        space::horizontal(),
-        outline_button(
-            icons::DOWNLOAD,
-            t!("pdf.save"),
-            Some(Message::Attachment {
-                id: pdf.attachment.clone(),
-                save: true,
-            }),
-            c
-        ),
-        outline_button(
-            icons::EXTERNAL,
-            t!("pdf.open_in_app"),
-            Some(Message::OpenPdfExternally),
-            c
-        ),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
-    let pages = column(
-        pdf.pages
-            .iter()
-            .map(|page| image(page.clone()).width(Length::Fill).into()),
-    )
-    .spacing(12)
-    .padding([20, 32])
-    .max_width(900);
-    column![
-        container(toolbar).height(52).padding([0, 16]).center_y(52),
-        rule::horizontal(1).style(style::line(c)),
-        scrollable(container(pages).center_x(Length::Fill)).height(Length::Fill),
-    ]
-    .into()
-}
-
-fn outline_button<'a>(
-    paths: &'static str,
-    label: impl text::IntoFragment<'a>,
-    on_press: Option<Message>,
-    c: Colors,
-) -> Element<'a, Message> {
-    button(
-        row![
-            icon(paths, 15.0, c.text),
-            text(label)
-                .size(12.5)
-                .font(weight(SANS, font::Weight::Medium))
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .height(Length::Fill),
-    )
-    .height(30)
-    .padding([0, 10])
-    .style(style::outline_button(c))
-    .on_press_maybe(on_press)
-    .into()
-}
-
-/// An icon-only button; `label` shows as its tooltip.
-fn icon_button<'a>(
-    paths: &'static str,
-    label: impl text::IntoFragment<'a>,
-    on_press: Option<Message>,
-    c: Colors,
-) -> Element<'a, Message> {
-    tinted_icon_button(paths, label, on_press, c, c.muted)
-}
-
-fn tinted_icon_button<'a>(
-    paths: &'static str,
-    label: impl text::IntoFragment<'a>,
-    on_press: Option<Message>,
-    c: Colors,
-    tint: iced::Color,
-) -> Element<'a, Message> {
-    tooltip(
-        button(icon(paths, 18.0, tint))
-            .width(30)
-            .height(30)
-            .padding(6)
-            .style(style::icon_button(c))
-            .on_press_maybe(on_press),
-        container(text(label).size(12))
-            .padding([4, 8])
-            .style(style::rounded(c.panel2, 6.0)),
-        tooltip::Position::Bottom,
-    )
-    .into()
 }
 
 fn plain_spans(text: &str) -> Vec<html::Span> {
@@ -2953,36 +2062,6 @@ fn load_folders(app: &mut App) -> Task<Message> {
         session.run(move |outlook| outlook.folders(&shared)),
         Message::Folders,
     )
-}
-
-/// "Afbeeldingen laden" above a mail whose external images were held back.
-fn images_notice(app: &App, c: Colors) -> Element<'_, Message> {
-    if app.prefs.load_images
-        || app.show_images
-        || !app.body.iter().any(|span| span.remote_image().is_some())
-    {
-        return space().into();
-    }
-    container(
-        row![
-            icon(icons::IMAGE, 14.0, c.muted),
-            text(t!("reading.images_blocked"))
-                .size(12.5)
-                .color(c.muted)
-                .width(Length::Fill),
-            outline_button(
-                icons::DOWNLOAD,
-                t!("reading.load_images"),
-                Some(Message::LoadImages),
-                c
-            ),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .padding([8, 12])
-    .style(style::boxed(c.panel2, c, 8.0))
-    .into()
 }
 
 /// Fetches the open mail's external images, each in its own worker.
@@ -3043,141 +2122,20 @@ fn shown_background(frame: &html::Frame, dark: bool) -> Option<[u8; 3]> {
 
 /// A mail's text color, unless it would vanish against what is behind it (`back`, or the theme).
 /// On a colored block an unreadable color turns white or black, whichever stands out.
-fn readable(color: Option<[u8; 3]>, back: Option<[u8; 3]>, dark: bool) -> Option<iced::Color> {
+fn readable(color: Option<[u8; 3]>, back: Option<[u8; 3]>, dark: bool) -> Option<style::Color> {
     let behind = back.map_or(if dark { 0.1 } else { 1.0 }, luminance);
     if let Some(color) = color.filter(|&color| (luminance(color) - behind).abs() >= 0.4) {
-        return Some(iced::Color::from_rgb8(color[0], color[1], color[2]));
+        return Some(style::hex(u32::from_be_bytes([
+            0, color[0], color[1], color[2],
+        ])));
     }
     back.map(|_| {
         if behind < 0.5 {
-            iced::Color::WHITE
+            style::hex(0xFFFFFF)
         } else {
-            iced::Color::BLACK
+            style::hex(0x000000)
         }
     })
-}
-
-/// The body's text runs, broken by the images among them and boxed in their colored blocks.
-fn body_view<'a>(
-    spans: &'a [html::Span],
-    images: Option<&'a HashMap<usize, image::Handle>>,
-    dark: bool,
-) -> Element<'a, Message> {
-    blocks(spans, 0..spans.len(), 0, None, images, dark)
-}
-
-/// The spans in `range`, which all sit in the same `depth` frames, on the background `back`.
-fn blocks<'a>(
-    spans: &'a [html::Span],
-    range: std::ops::Range<usize>,
-    depth: usize,
-    back: Option<[u8; 3]>,
-    images: Option<&'a HashMap<usize, image::Handle>>,
-    dark: bool,
-) -> Element<'a, Message> {
-    let mut out = column![].spacing(10);
-    let mut at = range.start;
-    while at < range.end {
-        let part = &spans[at];
-        if let Some(frame) = part.frames.get(depth) {
-            let stop = (at..range.end)
-                .find(|&i| spans[i].frames.get(depth).map(|f| f.id) != Some(frame.id))
-                .unwrap_or(range.end);
-            let background = shown_background(frame, dark);
-            let inner = blocks(
-                spans,
-                at..stop,
-                depth + 1,
-                background.or(back),
-                images,
-                dark,
-            );
-            let rgb = |[r, g, b]: [u8; 3]| iced::Color::from_rgb8(r, g, b);
-            let border = iced::Border {
-                color: frame.border.map(rgb).unwrap_or_default(),
-                width: if frame.border.is_some() { 1.0 } else { 0.0 },
-                radius: 4.0.into(),
-            };
-            let boxed = background.is_some() || frame.border.is_some();
-            out = out.push(
-                container(inner)
-                    .width(Length::Fill)
-                    .padding(if boxed { 14 } else { 0 })
-                    .style(move |_| container::Style {
-                        background: background.map(|back| rgb(back).into()),
-                        border,
-                        ..container::Style::default()
-                    }),
-            );
-            at = stop;
-        } else if part.image.is_some() {
-            match images.and_then(|images| images.get(&at)) {
-                Some(handle) => out = out.push(image(handle.clone())),
-                // Not loaded (yet): the alt text stands in.
-                None => out = out.push(text_view(&spans[at..=at], back, dark)),
-            }
-            at += 1;
-        } else {
-            let stop = (at..range.end)
-                .find(|&i| spans[i].frames.len() > depth || spans[i].image.is_some())
-                .unwrap_or(range.end);
-            out = out.push(text_view(&spans[at..stop], back, dark));
-            at = stop;
-        }
-    }
-    out.into()
-}
-
-/// A run of text; `None` when it holds nothing but white space, such as the gap between blocks.
-fn text_view(
-    spans: &[html::Span],
-    back: Option<[u8; 3]>,
-    dark: bool,
-) -> Option<Element<'_, Message>> {
-    if spans.iter().all(|part| part.text.trim().is_empty()) {
-        return None;
-    }
-    let last = spans.len() - 1;
-    let spans: Vec<_> = spans
-        .iter()
-        .enumerate()
-        .map(|(at, part)| {
-            let font = Font {
-                weight: if part.bold {
-                    font::Weight::Bold
-                } else {
-                    font::Weight::Normal
-                },
-                style: if part.italic {
-                    font::Style::Italic
-                } else {
-                    font::Style::Normal
-                },
-                ..SANS
-            };
-            // The line breaks around a block are its frame's padding now.
-            let mut words = part.text.as_str();
-            if at == 0 {
-                words = words.trim_start_matches('\n');
-            }
-            if at == last {
-                words = words.trim_end_matches('\n');
-            }
-            span(words)
-                .font(font)
-                .size(part.size.unwrap_or(if part.heading { 20.0 } else { 14.0 }))
-                .underline(part.link.is_some() || part.underline)
-                .strikethrough(part.strike)
-                .color_maybe(readable(part.color, back, dark))
-                .link_maybe(part.link.clone())
-        })
-        .collect();
-    Some(
-        rich_text(spans)
-            .line_height(1.6)
-            .on_link_click(Message::OpenLink)
-            .into(),
-    )
 }
 
 /// Opens an http(s) or mailto link in the user's own browser or mail handler.
@@ -3346,297 +2304,6 @@ fn open_externally(target: &std::ffi::OsStr) -> std::io::Result<()> {
     Ok(())
 }
 
-/// One line of the compose header: a muted label, then its content.
-fn field_row<'a>(
-    label: impl text::IntoFragment<'a>,
-    content: Element<'a, Message>,
-    c: Colors,
-) -> Element<'a, Message> {
-    column![
-        container(
-            row![text(label).size(12.5).color(c.muted).width(74), content]
-                .spacing(12)
-                .align_y(Alignment::Center)
-        )
-        .width(Length::Fill)
-        .padding([7, 20]),
-        rule::horizontal(1).style(style::line(c)),
-    ]
-    .into()
-}
-
-/// Address chips with a remove button each, then a field for the next address.
-fn recipients_view(
-    field: Field,
-    recipients: &Recipients,
-    editable: bool,
-    c: Colors,
-) -> Element<'_, Message> {
-    let chips = recipients.chips.iter().enumerate().map(|(index, address)| {
-        container(
-            row![
-                style::avatar(address, 20.0),
-                text(address).size(12.5),
-                button(icon(icons::CLOSE, 12.0, c.muted))
-                    .padding(0)
-                    .style(style::icon_button(c))
-                    .on_press_maybe(editable.then_some(Message::RemoveRecipient(field, index))),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .height(26)
-        .padding(Padding {
-            top: 0.0,
-            right: 8.0,
-            bottom: 0.0,
-            left: 3.0,
-        })
-        .center_y(26)
-        .style(style::boxed(c.panel2, c, 13.0))
-        .into()
-    });
-    let placeholder = if recipients.chips.is_empty() {
-        t!("compose.address_hint")
-    } else {
-        Cow::Borrowed("")
-    };
-    let input = text_input(&placeholder, &recipients.typing)
-        .on_input_maybe(editable.then_some(move |typed| Message::RecipientInput(field, typed)))
-        .on_submit(Message::CommitRecipient(field))
-        .style(style::bare_input(c))
-        .padding([6, 0])
-        .width(if recipients.chips.is_empty() {
-            Length::Fill
-        } else {
-            Length::Fixed(220.0)
-        });
-    let line = row(chips.chain(std::iter::once(input.into())))
-        .spacing(6)
-        .width(Length::Fill)
-        .wrap();
-    if recipients.suggestions.is_empty() || recipients.typing.trim().is_empty() || !editable {
-        return dropdown::dropdown(line, None).into();
-    }
-    let suggestions = recipients
-        .options()
-        .enumerate()
-        .map(|(index, (person, address))| {
-            button(
-                row![
-                    style::avatar(&person.name, 24.0),
-                    column![
-                        text(&person.name).size(13),
-                        text(address).size(11.5).color(c.muted),
-                    ],
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding([4, 8])
-            .style(style::row_button(c, index == recipients.highlight, 6.0))
-            .on_press(Message::PickSuggestion(field, address.clone()))
-            .into()
-        });
-    // Floats over the fields below, as Outlook's suggestions do.
-    let menu = container(scrollable(column(suggestions).spacing(1)))
-        .max_width(420)
-        .max_height(360)
-        .padding(4)
-        .style(style::floating(c, c.panel, 8.0));
-    dropdown::dropdown(line, Some(menu.into()))
-        .on_dismiss(Message::DismissSuggestions(field))
-        .into()
-}
-
-fn compose_view(compose: &Compose, c: Colors) -> Element<'_, Message> {
-    let editable = !compose.sending;
-    let how = compose.answers.as_ref().map(|(how, _)| *how);
-    let title = match how {
-        None => t!("compose.new"),
-        Some(Respond::Reply) => t!("compose.reply"),
-        Some(Respond::ReplyAll) => t!("compose.reply_all"),
-        Some(Respond::Forward) => t!("compose.forward"),
-    };
-    let field = |label: Cow<'static, str>, content| field_row(label, content, c);
-    let subject_font = weight(SANS, font::Weight::Semibold);
-    let to: Element<'_, Message> = match how {
-        Some(Respond::Reply | Respond::ReplyAll) => text(&compose.to_label).into(),
-        // Cc and Bcc for new mail; Outlook's forward takes only To.
-        None if !compose.copies => row![
-            recipients_view(Field::To, &compose.to, editable, c),
-            button(text("Cc  Bcc").size(12.5).color(c.muted))
-                .padding([4, 6])
-                .style(style::icon_button(c))
-                .on_press_maybe(editable.then_some(Message::ShowCopies)),
-        ]
-        .align_y(Alignment::Center)
-        .into(),
-        _ => recipients_view(Field::To, &compose.to, editable, c),
-    };
-    let copies: Element<'_, Message> = if compose.copies {
-        column![
-            field(
-                "Cc".into(),
-                recipients_view(Field::Cc, &compose.cc, editable, c)
-            ),
-            field(
-                "Bcc".into(),
-                recipients_view(Field::Bcc, &compose.bcc, editable, c)
-            ),
-        ]
-        .into()
-    } else {
-        space().height(0).into()
-    };
-    let subject: Element<'_, Message> = match how {
-        None => text_input(&t!("compose.subject"), &compose.subject)
-            .on_input_maybe(editable.then_some(Message::EditSubject))
-            .style(style::bare_input(c))
-            .font(subject_font)
-            .size(14)
-            .padding(0)
-            .into(),
-        Some(_) => text(compose.subject.clone())
-            .size(14)
-            .font(subject_font)
-            .into(),
-    };
-    let quote: Element<'_, Message> = if how.is_some() {
-        container(
-            container(
-                column![
-                    text(&compose.quote_header)
-                        .size(11)
-                        .font(MONO)
-                        .color(c.muted),
-                    scrollable(text(&compose.quote).size(12.5).color(c.muted)),
-                ]
-                .spacing(4),
-            )
-            .padding([12, 14])
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(style::rounded(c.panel2, 8.0)),
-        )
-        .padding(Padding {
-            top: 0.0,
-            right: 20.0,
-            bottom: 12.0,
-            left: 20.0,
-        })
-        .height(Length::FillPortion(1))
-        .into()
-    } else {
-        space().into()
-    };
-    let send = button(
-        row![
-            icon(icons::SENT, 15.0, c.on_accent),
-            text(if compose.sending {
-                t!("compose.sending")
-            } else {
-                t!("compose.send")
-            })
-            .font(weight(SANS, font::Weight::Semibold)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .height(Length::Fill),
-    )
-    .height(36)
-    .padding([0, 14])
-    .style(style::accent_button(c))
-    .on_press_maybe(editable.then_some(Message::Send));
-    let files = row(compose.files.iter().enumerate().map(|(index, file)| {
-        container(
-            row![
-                icon(icons::ATTACHMENT, 14.0, c.text),
-                text(&file.name).size(12.5).wrapping(text::Wrapping::None),
-                text(outlook::size_label(file.bytes.len() as u64))
-                    .size(11)
-                    .font(MONO)
-                    .color(c.muted),
-                button(icon(icons::CLOSE, 12.0, c.muted))
-                    .padding(0)
-                    .style(style::icon_button(c))
-                    .on_press_maybe(editable.then_some(Message::RemoveFile(index))),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .height(26)
-        .padding([0, 8])
-        .center_y(26)
-        .style(style::boxed(c.panel2, c, 13.0))
-        .into()
-    }))
-    .spacing(6)
-    .wrap();
-
-    column![
-        container(
-            row![
-                text(title).size(15).font(weight(SANS, font::Weight::Bold)),
-                space::horizontal(),
-                icon_button(
-                    icons::CLOSE,
-                    t!("compose.close"),
-                    editable.then_some(Message::Discard),
-                    c
-                ),
-            ]
-            .align_y(Alignment::Center)
-        )
-        .height(52)
-        .padding(Padding {
-            top: 0.0,
-            right: 16.0,
-            bottom: 0.0,
-            left: 20.0
-        })
-        .center_y(52),
-        rule::horizontal(1).style(style::line(c)),
-        field(t!("compose.to"), to),
-        copies,
-        field(t!("compose.subject"), subject),
-        text_editor(&compose.body)
-            .placeholder(t!("compose.body"))
-            .on_action(Message::EditBody)
-            .style(style::bare_editor(c))
-            .size(14)
-            .padding([22, 24])
-            .height(Length::FillPortion(2)),
-        quote,
-        container(files).padding([0, 20]),
-        rule::horizontal(1).style(style::line(c)),
-        container(
-            row![
-                send,
-                icon_button(
-                    icons::ATTACHMENT,
-                    t!("compose.attach"),
-                    editable.then_some(Message::Attach),
-                    c
-                ),
-                space::horizontal(),
-                icon_button(
-                    icons::TRASH,
-                    t!("compose.discard"),
-                    editable.then_some(Message::Discard),
-                    c
-                ),
-            ]
-            .align_y(Alignment::Center)
-        )
-        .height(64)
-        .padding([0, 20])
-        .center_y(64),
-    ]
-    .into()
-}
-
 /// Loads what the calendar shows, from every calendar.
 fn load_events(app: &mut App) -> Task<Message> {
     let Some(session) = app.session.clone() else {
@@ -3717,43 +2384,17 @@ fn reload_if_needed(app: &mut App) -> Task<Message> {
     }
 }
 
-fn subscription(app: &App) -> Subscription<Message> {
-    let theme = iced::system::theme_changes().map(Message::ThemeMode);
-    let keys = iced::keyboard::listen().filter_map(shortcut);
-    let updates = match app.place {
-        update::Place::Installed => iced::time::every(UPDATE_EVERY).map(|_| Message::CheckUpdate),
-        _ => Subscription::none(),
-    };
-    let refresh = match app.session {
-        Some(_) => iced::time::every(REFRESH_EVERY).map(|_| Message::Tick),
-        None => Subscription::none(),
-    };
-    let focus = iced::window::events().filter_map(|(_, event)| match event {
-        window::Event::Focused => Some(Message::Focused(true)),
-        window::Event::Unfocused => Some(Message::Focused(false)),
-        _ => None,
-    });
-    let notifications = Subscription::run(notify::events).map(Message::Notification);
-    Subscription::batch([theme, keys, updates, refresh, focus, notifications])
-}
-
 /// Ctrl+K jumps to search; Esc leaves the search results; Delete trashes the open mail; Up/Down walk the list.
-fn shortcut(event: iced::keyboard::Event) -> Option<Message> {
-    use iced::keyboard::{Event, Key, key::Named};
-    if let Event::ModifiersChanged(modifiers) = event {
-        return Some(Message::AltHeld(modifiers.alt()));
-    }
-    let Event::KeyPressed { key, modifiers, .. } = event else {
-        return None;
-    };
-    match key.as_ref() {
-        Key::Character("k") if modifiers.command() => Some(Message::FocusSearch),
-        Key::Character(",") if modifiers.command() => Some(Message::ToggleSettings),
-        Key::Named(Named::Enter) if modifiers.command() => Some(Message::SaveDraft),
-        Key::Named(Named::Escape) => Some(Message::ClearSearch),
-        Key::Named(Named::Delete) => Some(Message::Delete),
-        Key::Named(Named::ArrowUp) => Some(Message::Step(-1)),
-        Key::Named(Named::ArrowDown) => Some(Message::Step(1)),
+fn shortcut(key: &gpui::Keystroke) -> Option<Message> {
+    let command = key.modifiers.control || key.modifiers.platform;
+    match key.key.as_str() {
+        "k" if command => Some(Message::FocusSearch),
+        "," if command => Some(Message::ToggleSettings),
+        "enter" if command => Some(Message::SaveDraft),
+        "escape" => Some(Message::ClearSearch),
+        "delete" => Some(Message::Delete),
+        "up" => Some(Message::Step(-1)),
+        "down" => Some(Message::Step(1)),
         _ => None,
     }
 }
@@ -3768,31 +2409,62 @@ fn system_language(vars: &[Option<String>]) -> Option<String> {
         .then_some(language)
 }
 
-fn main() -> iced::Result {
+/// The pictures a mail carries or links to, ready to draw.
+fn picture(bytes: Vec<u8>) -> Arc<gpui::Image> {
+    use gpui::ImageFormat::*;
+    let format = match bytes.as_slice() {
+        [0x89, b'P', ..] => Png,
+        [0xFF, 0xD8, ..] => Jpeg,
+        [b'G', b'I', b'F', ..] => Gif,
+        [b'R', b'I', b'F', b'F', ..] => Webp,
+        [b'B', b'M', ..] => Bmp,
+        _ => Svg,
+    };
+    Arc::new(gpui::Image::from_bytes(format, bytes))
+}
+
+/// The icons are path data in `style::icons`: an icon's "file name" is its paths.
+struct Icons;
+
+impl gpui::AssetSource for Icons {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        if path == "app-icon" {
+            return Ok(Some(update::ICON.as_bytes().into()));
+        }
+        Ok(Some(format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">{path}</svg>"#
+        ).into_bytes().into()))
+    }
+
+    fn list(&self, _: &str) -> gpui::Result<Vec<gpui::SharedString>> {
+        Ok(Vec::new())
+    }
+}
+
+fn main() {
+    use gpui::{AppContext, TaskExt, px, size};
     let vars = ["LC_ALL", "LC_MESSAGES", "LANG"].map(|name| std::env::var(name).ok());
     rust_i18n::set_locale(system_language(&vars).as_deref().unwrap_or("en"));
-    iced::application(boot, update, view)
-        .subscription(subscription)
-        .title("RustyMail")
-        .settings(iced::Settings {
-            default_font: SANS,
-            default_text_size: 13.into(),
-            ..iced::Settings::default()
-        })
-        .theme(|app: &App| style::theme(app.prefs.theme.dark(app.dark)))
-        .window(iced::window::Settings {
-            // Rail, calendar sidebar, the grid's toolbar and the event panel all fit from here;
-            // narrower, the toolbar would have to cut the date or the tabs.
-            min_size: Some(iced::Size::new(1440.0, 760.0)),
-            platform_specific: iced::window::settings::PlatformSpecific {
-                application_id: update::APP_ID.into(),
+    gpui_platform::application()
+        .with_assets(Icons)
+        .run(|cx: &mut gpui::App| {
+            input::bind_keys(cx);
+            let bounds = gpui::Bounds::centered(None, size(px(1440.), px(900.)), cx);
+            let options = gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                window_decorations: Some(gpui::WindowDecorations::Client),
+                // Rail, calendar sidebar, the grid's toolbar and the event panel all fit from
+                // here; narrower, the toolbar would have to cut the date or the tabs.
+                window_min_size: Some(size(px(1440.), px(760.))),
+                app_id: Some(update::APP_ID.into()),
                 ..Default::default()
-            },
-            ..Default::default()
-        })
-        .decorations(false)
-        .window_size((1440.0, 900.0))
-        .run()
+            };
+            cx.open_window(options, |window, cx| cx.new(|cx| ui::Root::new(window, cx)))
+                .detach_and_log_err(cx);
+            cx.on_window_closed(|cx, _| cx.quit()).detach();
+            cx.activate(true);
+        });
 }
 
 #[cfg(test)]

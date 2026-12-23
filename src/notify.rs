@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use iced::futures::{SinkExt, Stream, StreamExt};
+use futures::{SinkExt, StreamExt};
 use rust_i18n::t;
 use zbus::Variant;
 
@@ -121,8 +121,8 @@ pub fn withdraw(id: u32) {
 }
 
 /// Clicks on and closings of notifications, for a subscription.
-pub fn events() -> impl Stream<Item = Event> {
-    iced::stream::channel(8, async |mut events| {
+pub async fn events(mut events: futures::channel::mpsc::Sender<Event>) {
+    {
         let Some(connection) = crate::background(connection).await else {
             return;
         };
@@ -152,7 +152,7 @@ pub fn events() -> impl Stream<Item = Event> {
                 return;
             }
         }
-    })
+    }
 }
 
 /// The sender writes subject and preview, and many desktops read the body as markup.

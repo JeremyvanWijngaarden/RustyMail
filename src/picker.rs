@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use iced::futures::StreamExt;
+use futures::StreamExt;
 use zbus::{OwnedVariant, Variant};
 
 /// The files the user picks; none when they cancel.

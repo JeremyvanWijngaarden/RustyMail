@@ -25,6 +25,11 @@ pub struct Span {
 }
 
 impl Span {
+    /// Pixels the reading pane draws it at.
+    pub fn shown_size(&self) -> f32 {
+        self.size.unwrap_or(if self.heading { 20.0 } else { 14.0 })
+    }
+
     pub fn remote_image(&self) -> Option<&str> {
         self.image
             .as_deref()
