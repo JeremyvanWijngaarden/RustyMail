@@ -80,14 +80,25 @@ pub struct Attachment {
 }
 
 impl Attachment {
-    /// Like Outlook shows it: "12 kB", "3,4 MB".
     pub fn size_label(&self) -> String {
-        match self.size {
-            0..1_000 => format!("{} B", self.size),
-            1_000..1_000_000 => format!("{} kB", self.size / 1_000),
-            size => format!("{:.1} MB", size as f64 / 1e6).replace('.', ","),
-        }
+        size_label(self.size)
     }
+}
+
+/// Like Outlook shows it: "12 kB", "3,4 MB".
+pub fn size_label(size: u64) -> String {
+    match size {
+        0..1_000 => format!("{size} B"),
+        1_000..1_000_000 => format!("{} kB", size / 1_000),
+        size => format!("{:.1} MB", size as f64 / 1e6).replace('.', ","),
+    }
+}
+
+/// A file to send along with a mail.
+#[derive(Debug, Clone)]
+pub struct Upload {
+    pub name: String,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1064,23 +1075,30 @@ impl Outlook {
         bcc: &[String],
         subject: &str,
         text: &str,
+        files: &[Upload],
     ) -> Result<()> {
-        let message = json!({
+        let mut message = json!({
             "Subject": subject,
             "Body": {"ContentType": "Text", "Content": text},
             "ToRecipients": recipients(to),
             "CcRecipients": recipients(cc),
             "BccRecipients": recipients(bcc),
         });
+        if !files.is_empty() {
+            message["Attachments"] = files.iter().map(file_attachment).collect();
+        }
         let body = json!({"Message": message, "SaveToSentItems": true});
         self.request("POST", &format!("{API}/sendmail"), json!({}), Some(body))?;
         Ok(())
     }
 
     /// Replies to the sender, or with `all` to everyone; Outlook adds the quoted original and keeps the thread.
-    pub fn reply(&mut self, id: &str, text: &str, all: bool) -> Result<()> {
-        let (api, id) = route(id);
+    pub fn reply(&mut self, id: &str, text: &str, all: bool, files: &[Upload]) -> Result<()> {
         let action = if all { "replyall" } else { "reply" };
+        if !files.is_empty() {
+            return self.answer_with_files(id, action, &[], text, files);
+        }
+        let (api, id) = route(id);
         let url = format!("{api}/messages/{}/{action}", encode(id));
         let body = json!({"Comment": text_to_html(text)});
         self.request("POST", &url, json!({}), Some(body))?;
@@ -1088,11 +1106,48 @@ impl Outlook {
     }
 
     /// Forwards a message with its attachments; `text` goes above the original.
-    pub fn forward(&mut self, id: &str, to: &[String], text: &str) -> Result<()> {
+    pub fn forward(&mut self, id: &str, to: &[String], text: &str, files: &[Upload]) -> Result<()> {
+        if !files.is_empty() {
+            return self.answer_with_files(id, "forward", to, text, files);
+        }
         let (api, id) = route(id);
         let url = format!("{api}/messages/{}/forward", encode(id));
         let body = json!({"Comment": text_to_html(text), "ToRecipients": recipients(to)});
         self.request("POST", &url, json!({}), Some(body))?;
+        Ok(())
+    }
+
+    /// Outlook's reply and forward take no files: make the answer as a draft, add them, send it.
+    /// A step that fails leaves the draft in Drafts.
+    fn answer_with_files(
+        &mut self,
+        id: &str,
+        action: &str,
+        to: &[String],
+        text: &str,
+        files: &[Upload],
+    ) -> Result<()> {
+        let (api, id) = route(id);
+        let create = format!("{api}/messages/{}/create{action}", encode(id));
+        let draft = self.request("POST", &create, json!({}), Some(json!({})))?;
+        let url = format!(
+            "{api}/messages/{}",
+            encode(draft["Id"].as_str().ok_or("Outlook made no draft")?)
+        );
+        let quoted = draft["Body"]["Content"].as_str().unwrap_or_default();
+        let mut changes = json!({"Body": match draft["Body"]["ContentType"].as_str() {
+            Some("Text") => json!({"ContentType": "Text", "Content": format!("{text}\n\n{quoted}")}),
+            _ => json!({"ContentType": "HTML", "Content": above_quote(quoted, &text_to_html(text))}),
+        }});
+        if !to.is_empty() {
+            changes["ToRecipients"] = recipients(to).into();
+        }
+        self.request("PATCH", &url, json!({}), Some(changes))?;
+        for file in files {
+            let attachments = format!("{url}/attachments");
+            self.request("POST", &attachments, json!({}), Some(file_attachment(file)))?;
+        }
+        self.request("POST", &format!("{url}/send"), json!({}), None)?;
         Ok(())
     }
 
@@ -1370,6 +1425,24 @@ fn recipients(addresses: &[String]) -> Vec<Value> {
         .collect()
 }
 
+fn file_attachment(file: &Upload) -> Value {
+    json!({
+        "@odata.type": "#Microsoft.OutlookServices.FileAttachment",
+        "Name": file.name,
+        "ContentBytes": base64::engine::general_purpose::STANDARD.encode(&file.bytes),
+    })
+}
+
+/// Puts the typed answer at the top of the draft's body, above the quoted original.
+fn above_quote(draft: &str, comment: &str) -> String {
+    // After the `<body …>` tag when there is one, else in front of everything.
+    let at = draft
+        .find("<body")
+        .and_then(|body| Some(body + draft[body..].find('>')? + 1))
+        .unwrap_or(0);
+    format!("{}{comment}<br><br>{}", &draft[..at], &draft[at..])
+}
+
 /// The reply comment is HTML: escape the text and keep its line breaks.
 fn text_to_html(text: &str) -> String {
     text.replace('&', "&amp;")
@@ -1633,6 +1706,15 @@ mod tests {
     fn quotes_search_terms() {
         assert_eq!(search_term(" offerte \"Feka\" "), "\"offerte  Feka\"");
         assert_eq!(encode(&search_term("a b")), "%22a%20b%22");
+    }
+
+    #[test]
+    fn answer_goes_above_the_quote() {
+        assert_eq!(
+            above_quote("<html><body dir=\"ltr\"><hr>oud</body></html>", "nieuw"),
+            "<html><body dir=\"ltr\">nieuw<br><br><hr>oud</body></html>"
+        );
+        assert_eq!(above_quote("<hr>oud", "nieuw"), "nieuw<br><br><hr>oud");
     }
 
     #[test]

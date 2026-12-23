@@ -70,7 +70,7 @@ pub fn for_new_mail(mails: &[Mail]) -> Vec<(Note, Vec<String>, Clicked)> {
 
 /// One connection for every notification: GNOME lets only the connection that showed a
 /// notification close it, and tells that connection alone about clicks. Blocks the first time.
-fn connection() -> Option<&'static zbus::Connection> {
+pub(crate) fn connection() -> Option<&'static zbus::Connection> {
     static CONNECTION: OnceLock<Option<zbus::Connection>> = OnceLock::new();
     CONNECTION
         .get_or_init(|| zbus::block_on(zbus::Connection::session()).ok())

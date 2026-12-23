@@ -6,6 +6,7 @@ mod dropdown;
 mod html;
 mod notify;
 mod outlook;
+mod picker;
 mod settings;
 mod style;
 mod update;
@@ -157,8 +158,14 @@ struct Compose {
     copies: bool,
     subject: String,
     body: text_editor::Content,
+    /// Files to send along.
+    files: Vec<outlook::Upload>,
     sending: bool,
 }
+
+/// shortcut: files travel inside the JSON request, so one mail takes this much; switch to
+/// Outlook's upload sessions when bigger files must go.
+const MAX_ATTACHED: u64 = 25_000_000;
 
 impl Compose {
     fn new(answers: Option<(Respond, String)>, to_label: String, subject: String) -> Self {
@@ -173,6 +180,7 @@ impl Compose {
             copies: false,
             subject,
             body: text_editor::Content::new(),
+            files: Vec::new(),
             sending: false,
         }
     }
@@ -401,6 +409,10 @@ enum Message {
         save: bool,
     },
     AttachmentDone(Result<String, String>),
+    /// Asks which files to send along with the compose.
+    Attach,
+    Attached(Result<Vec<outlook::Upload>, String>),
+    RemoveFile(usize),
     PdfRendered {
         mail: String,
         attachment: String,
@@ -1275,11 +1287,70 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::Attach => {
+            let Some(compose) = &app.compose else {
+                return Task::none();
+            };
+            let mut room = MAX_ATTACHED.saturating_sub(
+                compose
+                    .files
+                    .iter()
+                    .map(|file| file.bytes.len() as u64)
+                    .sum(),
+            );
+            Task::perform(
+                async move {
+                    let paths = picker::files(t!("compose.attach").into()).await?;
+                    background(move || {
+                        let mut files = Vec::new();
+                        for path in paths {
+                            let failed = |error| format!("{}: {error}", path.display());
+                            // Check the size before reading: a huge file must not fill memory.
+                            let size = std::fs::metadata(&path).map_err(failed)?.len();
+                            if size > room {
+                                return Err(t!("error.attachments_too_big").into());
+                            }
+                            room -= size;
+                            files.push(outlook::Upload {
+                                name: path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned(),
+                                bytes: std::fs::read(&path).map_err(failed)?,
+                            });
+                        }
+                        Ok(files)
+                    })
+                    .await
+                },
+                Message::Attached,
+            )
+        }
+        Message::Attached(Ok(files)) => {
+            if let Some(compose) = &mut app.compose {
+                compose.files.extend(files);
+            }
+            Task::none()
+        }
+        Message::Attached(Err(error)) => {
+            app.status = t!("attachment.failed", error = error).into();
+            Task::none()
+        }
+        Message::RemoveFile(index) => {
+            if let Some(compose) = &mut app.compose
+                && index < compose.files.len()
+            {
+                compose.files.remove(index);
+            }
+            Task::none()
+        }
         Message::Send => {
             let (Some(session), Some(compose)) = (&app.session, &mut app.compose) else {
                 return Task::none();
             };
             let text = compose.body.text();
+            let files = compose.files.clone();
             type Job = Box<dyn FnOnce(&mut Outlook) -> browser::Result<()> + Send>;
             let answers = compose.answers.clone();
             // Reply and reply-all go to the original's people; the rest needs typed recipients.
@@ -1303,10 +1374,10 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             };
             let subject = compose.subject.clone();
             let job: Job = Box::new(move |outlook| match answers {
-                Some((Respond::Reply, id)) => outlook.reply(&id, &text, false),
-                Some((Respond::ReplyAll, id)) => outlook.reply(&id, &text, true),
-                Some((Respond::Forward, id)) => outlook.forward(&id, &to, &text),
-                None => outlook.send(&to, &cc, &bcc, &subject, &text),
+                Some((Respond::Reply, id)) => outlook.reply(&id, &text, false, &files),
+                Some((Respond::ReplyAll, id)) => outlook.reply(&id, &text, true, &files),
+                Some((Respond::Forward, id)) => outlook.forward(&id, &to, &text, &files),
+                None => outlook.send(&to, &cc, &bcc, &subject, &text, &files),
             });
             let job = session.run(job);
             compose.sending = true;
@@ -3478,6 +3549,31 @@ fn compose_view(compose: &Compose, c: Colors) -> Element<'_, Message> {
     .padding([0, 14])
     .style(style::accent_button(c))
     .on_press_maybe(editable.then_some(Message::Send));
+    let files = row(compose.files.iter().enumerate().map(|(index, file)| {
+        container(
+            row![
+                icon(icons::ATTACHMENT, 14.0, c.text),
+                text(&file.name).size(12.5).wrapping(text::Wrapping::None),
+                text(outlook::size_label(file.bytes.len() as u64))
+                    .size(11)
+                    .font(MONO)
+                    .color(c.muted),
+                button(icon(icons::CLOSE, 12.0, c.muted))
+                    .padding(0)
+                    .style(style::icon_button(c))
+                    .on_press_maybe(editable.then_some(Message::RemoveFile(index))),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .height(26)
+        .padding([0, 8])
+        .center_y(26)
+        .style(style::boxed(c.panel2, c, 13.0))
+        .into()
+    }))
+    .spacing(6)
+    .wrap();
 
     column![
         container(
@@ -3513,10 +3609,17 @@ fn compose_view(compose: &Compose, c: Colors) -> Element<'_, Message> {
             .padding([22, 24])
             .height(Length::FillPortion(2)),
         quote,
+        container(files).padding([0, 20]),
         rule::horizontal(1).style(style::line(c)),
         container(
             row![
                 send,
+                icon_button(
+                    icons::ATTACHMENT,
+                    t!("compose.attach"),
+                    editable.then_some(Message::Attach),
+                    c
+                ),
                 space::horizontal(),
                 icon_button(
                     icons::TRASH,
