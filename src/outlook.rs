@@ -947,7 +947,12 @@ impl Outlook {
             "{api}/mailfolders/{}/messages?$top={top}{filter}&$select={LIST_FIELDS}&$orderby=ReceivedDateTime%20desc",
             encode(id)
         );
-        self.mails(folder_id, &url)
+        let mut mails = self.mails(folder_id, &url)?;
+        // Outlook stores fractions of a second but writes whole ones, so `gt` keeps answering
+        // the message `since` came from.
+        // shortcut: a second mail in that same second is not notified, track ids if that bites.
+        mails.retain(|mail| since.is_none_or(|since| mail.received() > since));
+        Ok(mails)
     }
 
     /// Which of these messages are still unread. One gone from the mailbox counts as read; any
