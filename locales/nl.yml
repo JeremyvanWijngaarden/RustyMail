@@ -240,3 +240,8 @@ settings.clear_hint: "Verwijdert de lokale mappen- en berichtenlijsten. Er wordt
 settings.app: "App"
 settings.source: "Broncode op GitHub"
 gpui.not_ported: "Dit scherm is nog niet overgezet naar GPUI"
+status.moved: "Verplaatst naar %{folder}"
+status.mark_unread_failed: "Kon niet als ongelezen markeren: %{error}"
+reading.move: "Verplaatsen naar map"
+reading.mark_unread: "Markeren als ongelezen"
+reading.mark_read: "Markeren als gelezen"

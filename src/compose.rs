@@ -315,6 +315,7 @@ pub fn view(root: &Root, compose: &Compose, c: Colors, cx: &mut Context<Root>) -
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .track_scroll(&root.field("body").read(cx).scroll)
                 .px(px(24.))
                 .py(px(22.))
                 .text_size(px(14.))

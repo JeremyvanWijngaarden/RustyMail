@@ -4,11 +4,12 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId, KeyBinding, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
-    actions, div, fill, hsla, point, prelude::*, px, relative, size,
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId,
+    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
+    Pixels, Point, ScrollHandle, SharedString, Style, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WrappedLine, actions, div, fill, hsla, point, prelude::*, px, relative,
+    size,
 };
 
 actions!(
@@ -31,6 +32,14 @@ actions!(
         Paste,
         Cut,
         Copy,
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        DeleteWordLeft,
+        DeleteWordRight,
+        Undo,
+        Redo,
     ]
 );
 
@@ -56,6 +65,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", Home, context),
         KeyBinding::new("end", End, context),
         KeyBinding::new("enter", Enter, context),
+        KeyBinding::new("ctrl-left", WordLeft, context),
+        KeyBinding::new("ctrl-right", WordRight, context),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, context),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, context),
+        KeyBinding::new("ctrl-backspace", DeleteWordLeft, context),
+        KeyBinding::new("ctrl-delete", DeleteWordRight, context),
+        KeyBinding::new("ctrl-z", Undo, context),
+        KeyBinding::new("ctrl-shift-z", Redo, context),
+        KeyBinding::new("ctrl-y", Redo, context),
     ]);
 }
 
@@ -77,10 +95,27 @@ pub struct Input {
     marked: Option<Range<usize>>,
     /// The last frame's layout, one entry per line the user typed, for mouse and arrow keys.
     lines: Vec<WrappedLine>,
+    /// Where the text is drawn: the field's place, moved left by `shift`.
     bounds: Option<Bounds<Pixels>>,
     line_height: Pixels,
     selecting: bool,
+    /// For the scrolling container around a multiline field to track, so that the field can
+    /// keep its cursor in view.
+    pub scroll: ScrollHandle,
+    /// The cursor the container was last scrolled to.
+    revealed: usize,
+    /// How far a one-line field's text is moved left to keep its cursor in view.
+    shift: Pixels,
+    /// Earlier texts with their selections; `redo` holds what undo took back.
+    // shortcut: whole copies of the text, at most `HISTORY`; keep the edits instead if
+    // texts get big.
+    undo: Vec<(String, Range<usize>)>,
+    redo: Vec<(String, Range<usize>)>,
+    /// Where typing left off: a letter typed right there joins the same undo step.
+    typed: Option<usize>,
 }
+
+const HISTORY: usize = 200;
 
 impl EventEmitter<InputEvent> for Input {}
 
@@ -102,6 +137,12 @@ impl Input {
             bounds: None,
             line_height: px(0.),
             selecting: false,
+            scroll: ScrollHandle::new(),
+            revealed: 0,
+            shift: px(0.),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            typed: None,
         }
     }
 
@@ -113,7 +154,13 @@ impl Input {
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.text = text.to_owned();
         self.selected = text.len()..text.len();
+        // Text from outside is read from its start: no scrolling to the cursor.
+        self.revealed = text.len();
         self.marked = None;
+        // Another text altogether: its history is not this one's.
+        self.undo.clear();
+        self.redo.clear();
+        self.typed = None;
         self.lines.clear();
         cx.notify();
     }
@@ -129,6 +176,7 @@ impl Input {
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.selected = offset..offset;
         self.reversed = false;
+        self.typed = None;
         cx.notify();
     }
 
@@ -264,6 +312,76 @@ impl Input {
         self.select_to(self.vertical(1.), cx);
     }
 
+    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(word_before(&self.text, self.cursor()), cx);
+    }
+
+    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(word_after(&self.text, self.cursor()), cx);
+    }
+
+    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(word_before(&self.text, self.cursor()), cx);
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(word_after(&self.text, self.cursor()), cx);
+    }
+
+    // Like Backspace and Delete, a selection goes instead of a word.
+    fn delete_word_left(
+        &mut self,
+        _: &DeleteWordLeft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected.is_empty() {
+            self.select_to(word_before(&self.text, self.cursor()), cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn delete_word_right(
+        &mut self,
+        _: &DeleteWordRight,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected.is_empty() {
+            self.select_to(word_after(&self.text, self.cursor()), cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        self.step(true, window, cx);
+    }
+
+    fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        self.step(false, window, cx);
+    }
+
+    /// One step back in the history, or forward again.
+    fn step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (from, to) = match back {
+            true => (&mut self.undo, &mut self.redo),
+            false => (&mut self.redo, &mut self.undo),
+        };
+        let Some((text, selected)) = from.pop() else {
+            return;
+        };
+        to.push((
+            std::mem::replace(&mut self.text, text),
+            std::mem::replace(&mut self.selected, selected),
+        ));
+        self.reversed = false;
+        self.marked = None;
+        self.typed = None;
+        window.notify_text_input_changed(&self.focus);
+        cx.emit(InputEvent::Change);
+        cx.notify();
+    }
+
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
         self.move_to(0, cx);
         self.select_to(self.text.len(), cx);
@@ -319,8 +437,15 @@ impl Input {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.selecting = true;
         let index = self.mouse_index(event.position);
+        if event.click_count == 2 {
+            // Not `selecting`: the mouse moving a hair would shrink the word again.
+            let word = word_at(&self.text, index);
+            self.move_to(word.start, cx);
+            self.select_to(word.end, cx);
+            return;
+        }
+        self.selecting = true;
         match event.modifiers.shift {
             true => self.select_to(index, cx),
             false => self.move_to(index, cx),
@@ -359,7 +484,21 @@ impl Input {
             true => new_text.replace('\r', ""),
             false => new_text.replace(['\n', '\r'], " "),
         };
+        // Letters typed one after another undo together, a word at a time; so does text an
+        // input method is still composing.
+        let joins = range.is_empty()
+            && self.typed == Some(range.start)
+            && new_text.chars().count() == 1
+            && !new_text.contains(char::is_whitespace);
+        if !joins && self.marked.is_none() {
+            if self.undo.len() == HISTORY {
+                self.undo.remove(0);
+            }
+            self.undo.push((self.text.clone(), self.selected.clone()));
+        }
+        self.redo.clear();
         self.text.replace_range(range.clone(), &new_text);
+        self.typed = Some(range.start + new_text.len());
         (range.start, new_text.len())
     }
 }
@@ -519,6 +658,14 @@ impl Render for Input {
             .on_action(cx.listener(Self::select_up))
             .on_action(cx.listener(Self::select_down))
             .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
+            .on_action(cx.listener(Self::delete_word_left))
+            .on_action(cx.listener(Self::delete_word_right))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
             .on_action(cx.listener(Self::enter))
@@ -539,6 +686,8 @@ struct TextElement {
 }
 
 struct Painted {
+    /// Where the text starts: left of the field when a one-line field is scrolled.
+    origin: Point<Pixels>,
     lines: Vec<WrappedLine>,
     cursor: Option<PaintQuad>,
     selection: Vec<PaintQuad>,
@@ -657,17 +806,36 @@ impl Element for TextElement {
                 .unwrap_or_default()
         };
         let (lines, kept) = (shape(window), shape(window));
-        self.input.update(cx, |input, _| {
+        let origin = self.input.update(cx, |input, _| {
             // The placeholder is no text: positions come from the (empty) text itself.
             input.lines = match input.text.is_empty() {
                 true => Vec::new(),
                 false => kept,
             };
-            input.bounds = Some(bounds);
             input.line_height = line_height;
+            let cursor = input.position(input.cursor());
+            if !multiline {
+                let shown = cursor.x - input.shift;
+                input.shift -= nudge(shown, shown + px(2.), px(0.), bounds.size.width);
+            } else if input.cursor() != input.revealed {
+                input.revealed = input.cursor();
+                let view = input.scroll.bounds();
+                let top = bounds.origin.y + cursor.y;
+                let by = nudge(top, top + line_height, view.top(), view.bottom());
+                // No height: nothing tracks the handle.
+                if view.size.height > px(0.) && by != px(0.) {
+                    let offset = input.scroll.offset();
+                    input.scroll.set_offset(point(offset.x, offset.y + by));
+                    // This frame is already laid out; the next one shows the new place.
+                    window.on_next_frame(|window, _| window.refresh());
+                }
+            }
+            let origin = point(bounds.origin.x - input.shift, bounds.origin.y);
+            input.bounds = Some(Bounds::new(origin, bounds.size));
+            origin
         });
         let input = self.input.read(cx);
-        let at = |index| bounds.origin + input.position(index);
+        let at = |index| origin + input.position(index);
         let cursor = fill(
             Bounds::new(at(input.cursor()), size(px(1.5), line_height)),
             color,
@@ -696,6 +864,7 @@ impl Element for TextElement {
         }
         selection.extend(row.map(|row| highlight(row, line_height)));
         Painted {
+            origin,
             lines,
             cursor: input.selected.is_empty().then_some(cursor),
             selection,
@@ -715,23 +884,26 @@ impl Element for TextElement {
         let focus = self.input.read(cx).focus.clone();
         window.handle_input(
             &focus,
-            ElementInputHandler::new(bounds, self.input.clone()),
+            ElementInputHandler::new(Bounds::new(painted.origin, bounds.size), self.input.clone()),
             cx,
         );
-        for quad in painted.selection.drain(..) {
-            window.paint_quad(quad);
-        }
-        let line_height = window.line_height();
-        let mut origin = bounds.origin;
-        for line in &painted.lines {
-            let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
-            origin.y += line.size(line_height).height;
-        }
-        if focus.is_focused(window)
-            && let Some(cursor) = painted.cursor.take()
-        {
-            window.paint_quad(cursor);
-        }
+        // Text scrolled out of a one-line field stays out of sight.
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for quad in painted.selection.drain(..) {
+                window.paint_quad(quad);
+            }
+            let line_height = window.line_height();
+            let mut origin = painted.origin;
+            for line in &painted.lines {
+                let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
+                origin.y += line.size(line_height).height;
+            }
+            if focus.is_focused(window)
+                && let Some(cursor) = painted.cursor.take()
+            {
+                window.paint_quad(cursor);
+            }
+        });
     }
 }
 
@@ -740,6 +912,36 @@ fn highlight((start, end): (Point<Pixels>, Pixels), line_height: Pixels) -> Pain
         Bounds::from_corners(start, point(end, start.y + line_height)),
         hsla(0.6, 0.7, 0.55, 0.3),
     )
+}
+
+/// The start of the word at or before `offset`.
+fn word_before(text: &str, offset: usize) -> usize {
+    let before = text[..offset].trim_end_matches(|c: char| !c.is_alphanumeric());
+    before.trim_end_matches(char::is_alphanumeric).len()
+}
+
+/// The end of the word at or after `offset`.
+fn word_after(text: &str, offset: usize) -> usize {
+    let after = text[offset..].trim_start_matches(|c: char| !c.is_alphanumeric());
+    text.len() - after.trim_start_matches(char::is_alphanumeric).len()
+}
+
+/// The word `offset` lies in or against; empty between other characters.
+fn word_at(text: &str, offset: usize) -> Range<usize> {
+    let start = text[..offset].trim_end_matches(char::is_alphanumeric).len();
+    let rest = text[offset..].trim_start_matches(char::is_alphanumeric);
+    start..text.len() - rest.len()
+}
+
+/// How far to move something lying at `from..to` to bring it within `low..high`.
+fn nudge(from: Pixels, to: Pixels, low: Pixels, high: Pixels) -> Pixels {
+    if from < low {
+        low - from
+    } else if to > high {
+        high - to
+    } else {
+        px(0.)
+    }
 }
 
 /// Input methods count in UTF-16 units; Rust strings in bytes.
@@ -756,6 +958,35 @@ fn byte_at_utf16(text: &str, offset: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use gpui::px;
+
+    #[test]
+    fn nudges_only_what_is_out_of_view() {
+        let nudge = |from, to| super::nudge(px(from), px(to), px(100.), px(200.));
+        assert_eq!(nudge(120., 140.), px(0.));
+        assert_eq!(nudge(90., 110.), px(10.));
+        assert_eq!(nudge(190., 210.), px(-10.));
+    }
+
+    #[test]
+    fn words_end_where_letters_do() {
+        let text = "één, twee  drie";
+        assert_eq!(super::word_before(text, text.len()), 13);
+        assert_eq!(super::word_before(text, 13), 7);
+        assert_eq!(super::word_before(text, 2), 0);
+        assert_eq!(super::word_after(text, 0), 5);
+        assert_eq!(super::word_after(text, 5), 11);
+        assert_eq!(super::word_after(text, text.len()), text.len());
+    }
+
+    #[test]
+    fn a_double_click_takes_the_whole_word() {
+        let text = "één, twee";
+        assert_eq!(super::word_at(text, 2), 0..5);
+        assert_eq!(super::word_at(text, 7), 7..text.len());
+        assert_eq!(super::word_at(text, 6), 6..6);
+    }
+
     #[test]
     fn utf16_offsets_land_on_characters() {
         let text = "aé😀b";
