@@ -437,8 +437,15 @@ impl Input {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.selecting = true;
         let index = self.mouse_index(event.position);
+        if event.click_count == 2 {
+            // Not `selecting`: the mouse moving a hair would shrink the word again.
+            let word = word_at(&self.text, index);
+            self.move_to(word.start, cx);
+            self.select_to(word.end, cx);
+            return;
+        }
+        self.selecting = true;
         match event.modifiers.shift {
             true => self.select_to(index, cx),
             false => self.move_to(index, cx),
@@ -919,6 +926,13 @@ fn word_after(text: &str, offset: usize) -> usize {
     text.len() - after.trim_start_matches(char::is_alphanumeric).len()
 }
 
+/// The word `offset` lies in or against; empty between other characters.
+fn word_at(text: &str, offset: usize) -> Range<usize> {
+    let start = text[..offset].trim_end_matches(char::is_alphanumeric).len();
+    let rest = text[offset..].trim_start_matches(char::is_alphanumeric);
+    start..text.len() - rest.len()
+}
+
 /// How far to move something lying at `from..to` to bring it within `low..high`.
 fn nudge(from: Pixels, to: Pixels, low: Pixels, high: Pixels) -> Pixels {
     if from < low {
@@ -963,6 +977,14 @@ mod tests {
         assert_eq!(super::word_after(text, 0), 5);
         assert_eq!(super::word_after(text, 5), 11);
         assert_eq!(super::word_after(text, text.len()), text.len());
+    }
+
+    #[test]
+    fn a_double_click_takes_the_whole_word() {
+        let text = "één, twee";
+        assert_eq!(super::word_at(text, 2), 0..5);
+        assert_eq!(super::word_at(text, 7), 7..text.len());
+        assert_eq!(super::word_at(text, 6), 6..6);
     }
 
     #[test]
