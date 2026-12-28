@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, Div, FontStyle, FontWeight, HighlightStyle, InteractiveText,
-    StrikethroughStyle, StyledText, UnderlineStyle, div, img, prelude::*, px, relative,
+    StrikethroughStyle, StyledText, UnderlineStyle, deferred, div, img, prelude::*, px, relative,
 };
 use rust_i18n::t;
 
@@ -431,6 +431,78 @@ fn pdf_view(pane: Div, pdf: &crate::Pdf, c: Colors, cx: &mut Context<Root>) -> D
     )
 }
 
+/// The button that moves the open mail, with the folders of its mailbox under it once pressed.
+fn move_button(app: &App, mail: &Mail, c: Colors, cx: &mut Context<Root>) -> Div {
+    let button = div().relative().child(icon_button(
+        "move",
+        icons::FOLDER,
+        t!("reading.move"),
+        Some(Message::MoveMenu(true)),
+        c,
+        cx,
+    ));
+    if !app.move_menu {
+        return button;
+    }
+    let current = mail.parent_folder_id.as_ref().or(app.folder.as_ref());
+    let folders: Vec<_> = app
+        .folders
+        .iter()
+        .enumerate()
+        .filter(|(_, folder)| {
+            !folder.is_shared_root()
+                && Some(&folder.id) != current
+                && outlook::same_mailbox(&folder.id, &mail.id)
+        })
+        .map(|(index, folder)| {
+            let depth = folder.depth.saturating_sub(folder.top_depth());
+            div()
+                .id(("move-to", index))
+                .h(px(30.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .pl(px(8.0 + 14.0 * depth as f32))
+                .pr(px(8.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|row| row.bg(c.sel))
+                .on_click(on(cx, Message::MoveTo(folder.id.clone())))
+                .child(icon(folder_icon(index, folder), 16.0, c.muted))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(folder.display_name.clone()),
+                )
+        })
+        .collect();
+    // Floats over the mail, as the address suggestions do over the compose.
+    let menu = div()
+        .id("move-menu")
+        .absolute()
+        .top_full()
+        .left_0()
+        .w(px(260.))
+        .max_h(px(360.))
+        .overflow_y_scroll()
+        .occlude()
+        .p(px(4.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(c.line)
+        .bg(c.panel)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .on_mouse_down_out(cx.listener(|root, _, _, cx| root.send(Message::MoveMenu(false), cx)))
+        .children(folders);
+    button.child(deferred(menu))
+}
+
 fn message(pane: Div, app: &App, mail: &Mail, c: Colors, cx: &mut Context<Root>) -> Div {
     let toolbar = div()
         .h(px(52.))
@@ -470,6 +542,20 @@ fn message(pane: Div, app: &App, mail: &Mail, c: Colors, cx: &mut Context<Root>)
             t!("reading.archive"),
             Some(Message::Archive),
             c,
+            cx,
+        ))
+        .child(move_button(app, mail, c, cx))
+        .child(tinted_icon_button(
+            "read",
+            icons::MAIL,
+            if mail.is_read {
+                t!("reading.mark_unread")
+            } else {
+                t!("reading.mark_read")
+            },
+            Some(Message::ToggleRead),
+            c,
+            if mail.is_read { c.muted } else { c.accent },
             cx,
         ))
         .child(tinted_icon_button(

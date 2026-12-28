@@ -190,6 +190,12 @@ fn route(id: &str) -> (String, &str) {
     }
 }
 
+/// Whether two ids (of mails or folders) are of the same mailbox; a mail only moves within its own.
+pub fn same_mailbox(a: &str, b: &str) -> bool {
+    let mailbox = |id: &str| id.split_once(SHARED).map(|(mailbox, _)| mailbox.to_owned());
+    mailbox(a) == mailbox(b)
+}
+
 /// Gives an id of a shared mailbox its address, so later calls reach that mailbox.
 fn tag(mailbox: Option<&str>, id: &mut String) {
     if let Some(mailbox) = mailbox {
@@ -1160,7 +1166,8 @@ impl Outlook {
     pub fn move_to(&mut self, id: &str, destination: &str) -> Result<()> {
         let (api, id) = route(id);
         let url = format!("{api}/messages/{}/move", encode(id));
-        let body = json!({"DestinationId": destination});
+        // A folder of a shared mailbox carries its address; Outlook wants the bare id.
+        let body = json!({"DestinationId": route(destination).1});
         self.request("POST", &url, json!({}), Some(body))?;
         Ok(())
     }
@@ -1316,10 +1323,10 @@ impl Outlook {
         Ok(())
     }
 
-    pub fn mark_read(&mut self, id: &str) -> Result<()> {
+    pub fn set_read(&mut self, id: &str, read: bool) -> Result<()> {
         let (api, id) = route(id);
         let url = format!("{api}/messages/{}", encode(id));
-        self.request("PATCH", &url, json!({}), Some(json!({"IsRead": true})))?;
+        self.request("PATCH", &url, json!({}), Some(json!({"IsRead": read})))?;
         Ok(())
     }
 }
@@ -1496,6 +1503,15 @@ fn encode(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mail_moves_only_within_its_own_mailbox() {
+        assert!(same_mailbox("mail", "folder"));
+        assert!(same_mailbox("team@x.nl|mail", "team@x.nl|folder"));
+        assert!(!same_mailbox("team@x.nl|mail", "folder"));
+        assert!(!same_mailbox("team@x.nl|mail", "other@x.nl|folder"));
+        assert_eq!(route("team@x.nl|folder").1, "folder");
+    }
 
     #[test]
     fn recognises_only_outlook_mail_pages() {

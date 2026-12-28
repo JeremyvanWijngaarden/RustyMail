@@ -282,6 +282,8 @@ struct App {
     drag: Option<calendar::Drag>,
     /// The day and height in the grid under the pointer, where a drag starts.
     hover: Option<(chrono::NaiveDate, f32)>,
+    /// The folders to move the open mail to are showing.
+    move_menu: bool,
     /// An event being moved or resized.
     moving: Option<calendar::Move>,
     /// The event under the pointer, which shows its resize bars.
@@ -356,7 +358,13 @@ enum Message {
     FocusSearch,
     Archive,
     Delete,
+    /// Shows or hides the folders to move the open mail to.
+    MoveMenu(bool),
+    /// Moves the open mail to this folder.
+    MoveTo(String),
     ToggleFlag,
+    /// Marks the open mail unread, or read again.
+    ToggleRead,
     /// A message left its folder (archived or deleted); `done` names what happened.
     Moved {
         mail: String,
@@ -424,6 +432,7 @@ enum Message {
     MarkedRead {
         folder: String,
         mail: String,
+        read: bool,
         done: Result<(), String>,
     },
     NewMail,
@@ -666,8 +675,9 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if let Some(field) = suggesting(app) {
                 return update(app, Message::DismissSuggestions(field));
             }
-            // Esc closes a new event or a drag before it touches the search.
-            if app.draft.take().is_some()
+            // Esc closes a menu, a new event or a drag before it touches the search.
+            if std::mem::take(&mut app.move_menu)
+                || app.draft.take().is_some()
                 || app.drag.take().is_some()
                 || app.moving.take().is_some()
             {
@@ -680,17 +690,28 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::FocusSearch => Task::effect(Effect::Focus(SEARCH_FIELD)),
-        Message::Archive | Message::Delete => {
+        Message::MoveMenu(show) => {
+            app.move_menu = show;
+            Task::none()
+        }
+        Message::Archive | Message::Delete | Message::MoveTo(_) => {
             // The Delete key also arrives here, so ignore it while the mail view is hidden.
             if app.view != View::Mail || app.settings {
                 return Task::none();
             }
+            app.move_menu = false;
             let (Some(session), Some(mail)) = (&app.session, app.open_mail()) else {
                 return Task::none();
             };
             let (destination, done) = match message {
-                Message::Archive => ("archive", t!("status.archived")),
-                _ => ("deleteditems", t!("status.deleted")),
+                Message::Archive => ("archive".to_owned(), t!("status.archived")),
+                Message::MoveTo(folder) => {
+                    let name = app.folders.iter().find(|known| known.id == folder);
+                    let name = name.map_or("", |known| known.display_name.as_str());
+                    let done = t!("status.moved", folder = name).into_owned();
+                    (folder, done.into())
+                }
+                _ => ("deleteditems".to_owned(), t!("status.deleted")),
             };
             let (id, folder, was_unread) = (
                 mail.id.clone(),
@@ -699,7 +720,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             );
             let mail_id = id.clone();
             Task::perform(
-                session.run(move |outlook| outlook.move_to(&mail_id, destination)),
+                session.run(move |outlook| outlook.move_to(&mail_id, &destination)),
                 move |result| Message::Moved {
                     mail: id.clone(),
                     folder: folder.clone(),
@@ -743,6 +764,24 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 Err(error) => app.status = t!("status.failed", error = error).into(),
             }
             Task::none()
+        }
+        Message::ToggleRead => {
+            let (Some(session), Some(mail)) = (&app.session, app.open_mail()) else {
+                return Task::none();
+            };
+            let (id, read) = (mail.id.clone(), !mail.is_read);
+            let folder = mail.parent_folder_id.clone().or_else(|| app.folder.clone());
+            let folder = folder.unwrap_or_default();
+            let mail_id = id.clone();
+            Task::perform(
+                session.run(move |outlook| outlook.set_read(&mail_id, read)),
+                move |done| Message::MarkedRead {
+                    folder: folder.clone(),
+                    mail: id.clone(),
+                    read,
+                    done,
+                },
+            )
         }
         Message::ToggleFlag => {
             let (Some(session), Some(mail)) = (&app.session, app.open_mail()) else {
@@ -947,6 +986,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 return Task::none();
             };
             app.open = Some(id.clone());
+            app.move_menu = false;
             app.body = plain_spans(&t!("status.loading"));
             app.body_html = None;
             app.images.clear();
@@ -973,10 +1013,11 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             let mail = mail.id.clone();
             let mail_id = mail.clone();
             let mark = Task::perform(
-                session.run(move |outlook| outlook.mark_read(&mail_id)),
+                session.run(move |outlook| outlook.set_read(&mail_id, true)),
                 move |done| Message::MarkedRead {
                     folder: folder.clone(),
                     mail: mail.clone(),
+                    read: true,
                     done,
                 },
             );
@@ -1166,15 +1207,22 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::MarkedRead {
             folder,
             mail,
+            read,
             done: Ok(()),
         } => {
             if let Some(mail) = app.mails.iter_mut().find(|known| known.id == mail) {
-                mail.is_read = true;
+                mail.is_read = read;
             }
             if let Some(folder) = app.folders.iter_mut().find(|known| known.id == folder) {
-                folder.unread_item_count = folder.unread_item_count.saturating_sub(1);
+                folder.unread_item_count = match read {
+                    true => folder.unread_item_count.saturating_sub(1),
+                    false => folder.unread_item_count + 1,
+                };
             }
-            withdraw_read(app, |read| read == mail)
+            if !read {
+                return Task::none();
+            }
+            withdraw_read(app, |notified| notified == mail)
         }
         Message::NewMail => {
             app.compose
@@ -1398,9 +1446,15 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::MarkedRead {
-            done: Err(error), ..
+            read,
+            done: Err(error),
+            ..
         } => {
-            app.status = t!("status.mark_read_failed", error = error).into();
+            app.status = match read {
+                true => t!("status.mark_read_failed", error = error),
+                false => t!("status.mark_unread_failed", error = error),
+            }
+            .into();
             Task::none()
         }
         Message::Notified(_, _, None) => Task::none(),

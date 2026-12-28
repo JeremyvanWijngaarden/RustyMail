@@ -18,7 +18,7 @@ RustyMail uses your normal Outlook Web sign-in, so it works with work and school
 - Read mail with a clean HTML rendering, and open links in your browser
 - Attachments, including a built-in PDF viewer
 - New mail, reply, reply all and forward, with files attached from a file dialog or dragged onto the mail
-- Archive, delete and flag
+- Archive, delete, flag, move to a folder and mark as unread
 - Calendar: day, work week, week and month views of all your calendars, with a small month to jump around
 - New events and Teams meetings with attendees, from the New event button or by dragging out a time in the grid
 - Drag your own events to move them, drag their top or bottom bar to change the time, and hold Alt to copy

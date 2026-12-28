@@ -240,3 +240,8 @@ settings.clear_hint: "Removes the local folder and message lists. Nothing is del
 settings.app: "App"
 settings.source: "Source on GitHub"
 gpui.not_ported: "This screen has not been ported to GPUI yet"
+status.moved: "Moved to %{folder}"
+status.mark_unread_failed: "Couldn't mark as unread: %{error}"
+reading.move: "Move to folder"
+reading.mark_unread: "Mark as unread"
+reading.mark_read: "Mark as read"
